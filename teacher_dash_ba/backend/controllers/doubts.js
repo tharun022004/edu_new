@@ -1,24 +1,49 @@
 const Doubt = require('../models/Doubt');
 const Class = require('../models/Class');
 
+const getTeacherClassIds = async teacherId => {
+  const classes = await Class.find({ teacher: teacherId }).select('_id');
+  return classes.map(classItem => classItem._id);
+};
+
+const findTeacherDoubt = async (doubtId, teacherId) => {
+  const classIds = await getTeacherClassIds(teacherId);
+  if (!classIds.length) return null;
+
+  return Doubt.findOne({ _id: doubtId, class: { $in: classIds } })
+    .populate('class', 'name subject grade');
+};
+
+const serializeDoubt = doubt => {
+  const data = typeof doubt.toObject === 'function' ? doubt.toObject() : { ...doubt };
+  const aiMessage = [...(data.responses || [])].reverse()
+    .find(response => response.authorType === 'ai')?.message;
+  return {
+    ...data,
+    aiResponse: data.aiResponse || aiMessage || data.aiSuggestion?.suggestion || ''
+  };
+};
+
 // @desc    Get all doubts
 // @route   GET /api/doubts
 // @access  Private
 exports.getDoubts = async (req, res, next) => {
   try {
     const { status, priority, class: classId, subject } = req.query;
-    
-    let query = {};
-    
-    // If classId is provided, filter by class
+
+    const classIds = await getTeacherClassIds(req.user.id);
+    let query = { class: { $in: classIds } };
+
     if (classId) {
+      if (!classIds.some(id => String(id) === String(classId))) {
+        return res.status(403).json({
+          success: false,
+          message: 'You are not authorized to view doubts for this class'
+        });
+      }
       query.class = classId;
-    } else {
-      // Get all classes for the teacher
-      const teacherClasses = await Class.find({ teacher: req.user.id }).select('_id');
-      query.class = { $in: teacherClasses.map(c => c._id) };
     }
-    
+
     if (status) query.status = status;
     if (priority) query.priority = priority;
     if (subject) query.subject = subject;
@@ -30,7 +55,7 @@ exports.getDoubts = async (req, res, next) => {
     res.status(200).json({
       success: true,
       count: doubts.length,
-      data: doubts
+      data: doubts.map(serializeDoubt)
     });
   } catch (error) {
     res.status(500).json({
@@ -46,8 +71,7 @@ exports.getDoubts = async (req, res, next) => {
 // @access  Private
 exports.getDoubt = async (req, res, next) => {
   try {
-    const doubt = await Doubt.findById(req.params.id)
-      .populate('class', 'name subject grade');
+    const doubt = await findTeacherDoubt(req.params.id, req.user.id);
 
     if (!doubt) {
       return res.status(404).json({
@@ -62,7 +86,7 @@ exports.getDoubt = async (req, res, next) => {
 
     res.status(200).json({
       success: true,
-      data: doubt
+      data: serializeDoubt(doubt)
     });
   } catch (error) {
     res.status(500).json({
@@ -110,7 +134,7 @@ exports.createDoubt = async (req, res, next) => {
 // @access  Private
 exports.updateDoubt = async (req, res, next) => {
   try {
-    let doubt = await Doubt.findById(req.params.id);
+    const doubt = await findTeacherDoubt(req.params.id, req.user.id);
 
     if (!doubt) {
       return res.status(404).json({
@@ -119,14 +143,22 @@ exports.updateDoubt = async (req, res, next) => {
       });
     }
 
-    doubt = await Doubt.findByIdAndUpdate(req.params.id, req.body, {
-      new: true,
-      runValidators: true
-    });
+    const updates = { ...req.body };
+    delete updates.class;
+    delete updates.teacher;
+    delete updates.student;
+    const updatedDoubt = await Doubt.findOneAndUpdate(
+      { _id: req.params.id, class: doubt.class._id },
+      updates,
+      {
+        new: true,
+        runValidators: true
+      }
+    ).populate('class', 'name subject grade');
 
     res.status(200).json({
       success: true,
-      data: doubt,
+      data: serializeDoubt(updatedDoubt),
       message: 'Doubt updated successfully'
     });
   } catch (error) {
@@ -143,7 +175,7 @@ exports.updateDoubt = async (req, res, next) => {
 // @access  Private
 exports.deleteDoubt = async (req, res, next) => {
   try {
-    const doubt = await Doubt.findById(req.params.id);
+    const doubt = await findTeacherDoubt(req.params.id, req.user.id);
 
     if (!doubt) {
       return res.status(404).json({
@@ -180,7 +212,7 @@ exports.deleteDoubt = async (req, res, next) => {
 // @access  Private
 exports.respondToDoubt = async (req, res, next) => {
   try {
-    const doubt = await Doubt.findById(req.params.id);
+    const doubt = await findTeacherDoubt(req.params.id, req.user.id);
 
     if (!doubt) {
       return res.status(404).json({
@@ -198,11 +230,14 @@ exports.respondToDoubt = async (req, res, next) => {
 
     doubt.responses.push(response);
     doubt.status = 'answered';
+    doubt.isResolved = false;
+    doubt.resolvedAt = undefined;
+    doubt.resolvedBy = undefined;
     await doubt.save();
 
     res.status(200).json({
       success: true,
-      data: doubt,
+      data: serializeDoubt(doubt),
       message: 'Response added successfully'
     });
   } catch (error) {
@@ -214,14 +249,61 @@ exports.respondToDoubt = async (req, res, next) => {
   }
 };
 
-// @desc    Resolve doubt (Disabled for teachers - only students can resolve)
+// @desc    Resolve doubt
 // @route   PUT /api/doubts/:id/resolve
 // @access  Private
 exports.resolveDoubt = async (req, res, next) => {
-  return res.status(403).json({
-    success: false,
-    message: 'Only students can mark a doubt as resolved. Teachers can only provide answers.'
-  });
+  try {
+    const doubt = await findTeacherDoubt(req.params.id, req.user.id);
+    if (!doubt) {
+      return res.status(404).json({ success: false, message: 'Doubt not found' });
+    }
+
+    doubt.status = 'resolved';
+    doubt.isResolved = true;
+    doubt.resolvedAt = new Date();
+    doubt.resolvedBy = req.user.id;
+    await doubt.save();
+
+    res.status(200).json({
+      success: true,
+      data: serializeDoubt(doubt),
+      message: 'Doubt resolved'
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Server error', error: error.message });
+  }
+};
+
+exports.updateDoubtStatus = async (req, res, next) => {
+  try {
+    const { status } = req.body;
+    if (!['pending', 'resolved'].includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Status must be pending or resolved'
+      });
+    }
+
+    const doubt = await findTeacherDoubt(req.params.id, req.user.id);
+    if (!doubt) {
+      return res.status(404).json({ success: false, message: 'Doubt not found' });
+    }
+
+    doubt.status = status;
+    doubt.isResolved = status === 'resolved';
+    doubt.resolvedAt = status === 'resolved' ? new Date() : undefined;
+    doubt.resolvedBy = status === 'resolved' ? req.user.id : undefined;
+    await doubt.save();
+
+    res.status(200).json({
+      success: true,
+      data: serializeDoubt(doubt),
+      message: status === 'resolved' ? 'Doubt resolved' : 'Doubt reopened'
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Server error', error: error.message });
+  }
 };
 
 // @desc    Get doubt statistics
@@ -230,8 +312,7 @@ exports.resolveDoubt = async (req, res, next) => {
 exports.getDoubtStats = async (req, res, next) => {
   try {
     // Get all classes for the teacher
-    const teacherClasses = await Class.find({ teacher: req.user.id }).select('_id');
-    const classIds = teacherClasses.map(c => c._id);
+    const classIds = await getTeacherClassIds(req.user.id);
 
     const totalDoubts = await Doubt.countDocuments({ class: { $in: classIds } });
     const solvedDoubts = await Doubt.countDocuments({ 
@@ -240,7 +321,7 @@ exports.getDoubtStats = async (req, res, next) => {
     });
     const pendingDoubts = await Doubt.countDocuments({ 
       class: { $in: classIds }, 
-      status: 'pending' 
+      status: { $in: ['pending', 'escalated'] }
     });
     const highPriorityDoubts = await Doubt.countDocuments({ 
       class: { $in: classIds }, 
@@ -272,7 +353,7 @@ exports.getDoubtStats = async (req, res, next) => {
 // @access  Private
 exports.generateAISuggestion = async (req, res, next) => {
   try {
-    const doubt = await Doubt.findById(req.params.id);
+    const doubt = await findTeacherDoubt(req.params.id, req.user.id);
 
     if (!doubt) {
       return res.status(404).json({

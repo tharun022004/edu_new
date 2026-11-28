@@ -1,9 +1,15 @@
 const express = require('express');
 const { CourseProgress, DailyActivity, WeeklyGoal } = require('../models/Progress');
 const User = require('../models/User');
+const { getProgress } = require('../controllers/progressAnalytics');
 const { validateProgressUpdate, validatePagination } = require('../middleware/validation');
 
 const router = express.Router();
+
+// @desc    Get learning analytics from assignment, quiz, and doubt records
+// @route   GET /api/progress?classId=all|<id>&timeframe=7d|30d|all
+// @access  Private
+router.get('/', getProgress);
 
 // @desc    Get user's course progress
 // @route   GET /api/progress/courses

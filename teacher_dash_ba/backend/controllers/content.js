@@ -1270,13 +1270,14 @@ exports.uploadFile = async (req, res, next) => {
     const teacherId = req.user?.id || req.body.teacher_id || '';
     const isPdf = req.file.mimetype === 'application/pdf' || req.file.originalname.toLowerCase().endsWith('.pdf');
     const addToAi = req.body.addToAi === undefined ? isPdf : (req.body.addToAi === 'true' || req.body.addToAi === true);
+    const skipPdfExtraction = req.body.skipPdfExtraction === 'true' || req.body.skipPdfExtraction === true;
 
     // Extract text from PDF and send it to the AI knowledge base in the same request.
     let extractedText = null;
     let aiIndexed = false;
     let chunksStored = 0;
     
-    if (isPdf) {
+    if (isPdf && !skipPdfExtraction) {
       try {
         console.log('📄 Extracting text from PDF:', req.file.originalname);
         

@@ -1,600 +1,770 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
-  ChatBubbleLeftRightIcon,
-  PaperAirplaneIcon,
-  MagnifyingGlassIcon,
-  CheckCircleIcon,
-  ClockIcon,
-  PlusCircleIcon,
-  XMarkIcon,
   ArrowLeftIcon,
+  CheckCircleIcon,
+  ChatBubbleLeftRightIcon,
+  EllipsisHorizontalIcon,
   ExclamationTriangleIcon,
-  TrashIcon,
+  MagnifyingGlassIcon,
+  PaperAirplaneIcon,
+  PlusCircleIcon,
+  SparklesIcon,
+  XMarkIcon
 } from '@heroicons/react/24/outline';
+import apiService from '../services/api';
 
-const TEACHER_BASE = 'http://localhost:5001/api';
+const EMPTY_FORM = { classId: '', topic: '', question: '' };
+const FILTERS = [
+  { value: 'all', label: 'All' },
+  { value: 'pending', label: 'Pending' },
+  { value: 'answered', label: 'Answered' },
+  { value: 'resolved', label: 'Resolved' }
+];
 
-const CATEGORIES = ['general', 'concept', 'homework', 'assignment', 'exam'];
-const PRIORITIES = ['low', 'medium', 'high'];
-const CATEGORY_EMOJI = { general: '❓', concept: '💡', homework: '📚', assignment: '📝', exam: '📋' };
-
-const getStudentEmail = () => {
-  try { return JSON.parse(localStorage.getItem('user') || '{}').email || ''; } catch { return ''; }
+const readStudent = () => {
+  try {
+    return JSON.parse(localStorage.getItem('user') || '{}');
+  } catch {
+    return {};
+  }
 };
-const getStudentName = () => {
-  try { const u = JSON.parse(localStorage.getItem('user') || '{}'); return u.name || u.fullName || u.email?.split('@')[0] || 'Student'; } catch { return 'Student'; }
+
+const getDoubtStatus = doubt => {
+  if (doubt.status === 'resolved' || doubt.status === 'closed') return 'resolved';
+  if (doubt.status === 'escalated') return 'pending';
+  return doubt.status === 'answered' ? 'answered' : 'pending';
+};
+
+const hasAiAnswer = doubt => (doubt.responses || []).some(response => response.authorType === 'ai');
+const hasTeacherAnswer = doubt => (doubt.responses || []).some(response => response.authorType === 'teacher');
+
+const getStatusLabel = doubt => {
+  if (doubt.status === 'escalated') return 'Sent to Teacher';
+  const status = getDoubtStatus(doubt);
+  if (status === 'resolved') return 'Resolved';
+  if (status === 'pending') return 'Pending';
+  return hasAiAnswer(doubt) && !hasTeacherAnswer(doubt) ? 'AI Answered' : 'Answered';
+};
+
+const getStatusClass = doubt => {
+  if (doubt.status === 'escalated') return 'bg-amber-50 text-amber-800 ring-amber-200';
+  const status = getDoubtStatus(doubt);
+  if (status === 'resolved') return 'bg-emerald-50 text-emerald-700 ring-emerald-200';
+  if (status === 'pending') return 'bg-amber-50 text-amber-700 ring-amber-200';
+  if (hasAiAnswer(doubt) && !hasTeacherAnswer(doubt)) return 'bg-violet-50 text-violet-700 ring-violet-200';
+  return 'bg-blue-50 text-blue-700 ring-blue-200';
+};
+
+const getLatestMessage = doubt => {
+  const responses = doubt.responses || [];
+  const latest = responses[responses.length - 1];
+  if (!latest) return doubt.question || '';
+  const prefix = latest.authorType === 'teacher' ? 'Teacher: '
+    : latest.authorType === 'ai' ? 'AI Tutor: '
+      : 'You: ';
+  return `${prefix}${latest.message || ''}`;
+};
+
+const formatTime = value => {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const minutes = Math.floor((Date.now() - date.getTime()) / 60000);
+  if (minutes < 1) return 'Just now';
+  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}h ago`;
+  return date.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+};
+
+const formatMessageTime = value => {
+  if (!value) return '';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? ''
+    : date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 };
 
 const DoubtResolution = () => {
-  const [view, setView] = useState('list'); // 'list' | 'thread' | 'ask'
+  const [searchParams, setSearchParams] = useSearchParams();
+  const autoAskHandled = useRef(false);
+  const student = readStudent();
+  const studentEmail = student.email || '';
+  const studentName = student.name || student.fullName || studentEmail.split('@')[0] || 'Student';
   const [doubts, setDoubts] = useState([]);
   const [selectedDoubt, setSelectedDoubt] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [submitting, setSubmitting] = useState(false);
-  const [replying, setReplying] = useState(false);
+  const [error, setError] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
   const [filterStatus, setFilterStatus] = useState('all');
-  const [toast, setToast] = useState(null);
-  const [replyText, setReplyText] = useState('');
+  const [mobileShowThread, setMobileShowThread] = useState(false);
+  const [showAskModal, setShowAskModal] = useState(false);
   const [enrolledClasses, setEnrolledClasses] = useState([]);
   const [classesLoading, setClassesLoading] = useState(false);
-  const [aiResponse, setAiResponse] = useState('');
+  const [classesError, setClassesError] = useState('');
+  const [form, setForm] = useState(EMPTY_FORM);
+  const [submitting, setSubmitting] = useState(false);
+  const [replyText, setReplyText] = useState('');
+  const [replying, setReplying] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
+  const [systemNotice, setSystemNotice] = useState('');
+  const [toast, setToast] = useState(null);
   const threadEndRef = useRef(null);
+  const toastTimer = useRef(null);
 
-  // New doubt form state — classId replaces manual subject entry
-  const [form, setForm] = useState({ title: '', question: '', classId: '', category: 'general', priority: 'medium' });
-
-  const studentEmail = getStudentEmail();
-  const studentName = getStudentName();
-
-  const showToast = (msg, type = 'success') => {
-    setToast({ msg, type });
-    setTimeout(() => setToast(null), 3500);
+  const showToast = (message, type = 'success') => {
+    setToast({ message, type });
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), 3500);
   };
 
-  const fetchDoubts = async () => {
-    if (!studentEmail) return;
+  const refreshDoubts = useCallback(async selectedId => {
+    if (!studentEmail) {
+      setLoading(false);
+      setError('Please log in to access doubt resolution.');
+      return [];
+    }
+
+    setLoading(true);
+    setError('');
     try {
-      setLoading(true);
-      const encoded = encodeURIComponent(studentEmail);
-      const ts = Date.now();
-      const res = await fetch(`${TEACHER_BASE}/student-doubts/${encoded}?_t=${ts}`, { headers: { 'Cache-Control': 'no-cache' } });
-      const data = await res.json();
-      if (data.success) setDoubts(data.data || []);
-    } catch (err) {
-      console.error('Failed to fetch doubts:', err);
+      const response = await apiService.getStudentDoubts(studentEmail);
+      const items = Array.isArray(response.data) ? response.data : [];
+      setDoubts(items);
+      setSelectedDoubt(current =>
+        items.find(item => item._id === selectedId) ||
+        items.find(item => item._id === current?._id) ||
+        items[0] ||
+        null
+      );
+      if (items.length === 0) setMobileShowThread(false);
+      return items;
+    } catch (loadError) {
+      setError(loadError.message || 'Could not load your doubts.');
+      return [];
     } finally {
       setLoading(false);
     }
+  }, [studentEmail]);
+
+  useEffect(() => {
+    refreshDoubts();
+    return () => {
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+    };
+  }, [refreshDoubts]);
+
+  useEffect(() => {
+    if (selectedDoubt) {
+      threadEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [selectedDoubt]);
+
+  const updateDoubt = updated => {
+    setSelectedDoubt(updated);
+    setDoubts(current => current.map(doubt => doubt._id === updated._id ? updated : doubt));
   };
 
-  const fetchThread = async (doubtId) => {
+  const selectDoubt = async doubt => {
+    setSelectedDoubt(doubt);
+    setMobileShowThread(true);
+    setSystemNotice('');
+    setReplyText('');
     try {
-      const encoded = encodeURIComponent(studentEmail);
-      const res = await fetch(`${TEACHER_BASE}/student-doubts/${encoded}/${doubtId}?_t=${Date.now()}`);
-      const data = await res.json();
-      if (data.success) {
-        setSelectedDoubt(data.data);
-        setDoubts(prev => prev.map(d => d._id === doubtId ? data.data : d));
-      }
-    } catch {}
+      const response = await apiService.getStudentDoubt(studentEmail, doubt._id);
+      if (response.data) updateDoubt(response.data);
+    } catch (loadError) {
+      showToast(loadError.message || 'Could not open this doubt.', 'error');
+    }
   };
 
-  // Fetch enrolled classes whenever the ask view opens
-  const fetchEnrolledClasses = async () => {
-    if (!studentEmail) return;
+  const openAskModal = useCallback(async (prefill = {}) => {
+    setForm({
+      ...EMPTY_FORM,
+      classId: prefill.classId || enrolledClasses[0]?._id || '',
+      topic: prefill.topic || ''
+    });
+    setClassesError('');
+    setShowAskModal(true);
     setClassesLoading(true);
     try {
-      const encoded = encodeURIComponent(studentEmail);
-      const res = await fetch(`http://localhost:5001/api/classes/student/${encoded}`);
-      const data = await res.json();
-      if (data.success && Array.isArray(data.data)) {
-        const classes = data.data
-          .map(entry => entry.class || entry)
-          .filter(c => c && c._id);
-        setEnrolledClasses(classes);
-        // Pre-select the first class
-        if (classes.length > 0) setForm(f => ({ ...f, classId: classes[0]._id }));
-      }
-    } catch (err) {
-      console.error('Failed to fetch enrolled classes:', err);
+      const response = await apiService.getStudentClasses();
+      const classes = (response.data || [])
+        .map(entry => entry.class || entry)
+        .filter(classItem => classItem?._id);
+      setEnrolledClasses(classes);
+      setForm(current => ({
+        ...current,
+        classId: classes.some(classItem => classItem._id === current.classId)
+          ? current.classId
+          : classes.find(classItem => classItem._id === prefill.classId)?._id || classes[0]?._id || '',
+        topic: current.topic || prefill.topic || ''
+      }));
+    } catch (loadError) {
+      setClassesError(loadError.message || 'Could not load your classes.');
     } finally {
       setClassesLoading(false);
     }
-  };
+  }, [enrolledClasses]);
 
-  useEffect(() => { fetchDoubts(); }, []);
-  useEffect(() => { if (view === 'ask') fetchEnrolledClasses(); }, [view]);
-  useEffect(() => { if (view === 'thread') setTimeout(() => threadEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 100); }, [view, selectedDoubt]);
+  useEffect(() => {
+    if (searchParams.get('ask') !== '1' || autoAskHandled.current) return;
+    autoAskHandled.current = true;
+    void openAskModal({
+      classId: searchParams.get('classId') || '',
+      topic: searchParams.get('topic') || ''
+    });
+    setSearchParams({}, { replace: true });
+  }, [openAskModal, searchParams, setSearchParams]);
 
-  const handleSubmitDoubt = async (e) => {
-    e.preventDefault();
-    if (!form.title.trim() || !form.question.trim()) { showToast('Please fill in title and question', 'error'); return; }
-    if (!form.classId) { showToast('Please select a course', 'error'); return; }
-    // Derive subject from the selected class
-    const selectedClass = enrolledClasses.find(c => c._id === form.classId);
-    const subject = selectedClass?.subject || selectedClass?.name || 'General';
+  const submitDoubt = async mode => {
+    const question = form.question.trim();
+    if (!form.classId || !question) {
+      showToast('Choose a class and enter your question.', 'error');
+      return;
+    }
+
+    const selectedClass = enrolledClasses.find(classItem => classItem._id === form.classId);
+    if (!selectedClass) {
+      showToast('Select one of your enrolled classes.', 'error');
+      return;
+    }
+
+    const subject = selectedClass.subject || selectedClass.name || 'General';
+    const title = question.length > 60 ? `${question.slice(0, 57).trimEnd()}...` : question;
     setSubmitting(true);
+    let aiAnswer = '';
+    let aiError = '';
+
     try {
-      const res = await fetch(`${TEACHER_BASE}/student-doubts`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ studentEmail, studentName, subject, classId: form.classId, category: form.category, priority: form.priority, title: form.title, question: form.question })
-      });
-      const data = await res.json();
-      if (data.success) {
-        showToast('Doubt submitted! Teacher will respond soon 🎉');
-        setForm(f => ({ title: '', question: '', classId: f.classId, category: 'general', priority: 'medium' }));
-        setView('list');
-        await fetchDoubts();
-      } else {
-        showToast(data.message || 'Failed to submit', 'error');
+      if (mode === 'ai') {
+        setAiLoading(true);
+        try {
+          aiAnswer = await apiService.askDoubtTutor({
+            question,
+            subject,
+            topic: form.topic.trim(),
+            classId: form.classId,
+            studentEmail
+          });
+        } catch (requestError) {
+          aiError = requestError.message || 'AI Tutor could not respond right now.';
+        } finally {
+          setAiLoading(false);
+        }
       }
-    } catch {
-      showToast('Error submitting doubt', 'error');
+
+      const response = await apiService.createStudentDoubt({
+        studentEmail,
+        studentName,
+        title,
+        question,
+        subject,
+        topic: form.topic.trim(),
+        classId: form.classId,
+        category: 'general',
+        priority: 'medium',
+        initialAiAnswer: aiAnswer
+      });
+
+      const created = response.data;
+      if (!created?._id) throw new Error('The doubt was not returned by the server.');
+      setShowAskModal(false);
+      setForm(EMPTY_FORM);
+      setSelectedDoubt(created);
+      setDoubts(current => [created, ...current.filter(item => item._id !== created._id)]);
+      setMobileShowThread(true);
+      setSystemNotice(aiError);
+      showToast(
+        aiError ? 'Your doubt was sent to your teacher. AI Tutor is unavailable.' : 'Your doubt has been created.',
+        aiError ? 'error' : 'success'
+      );
+      void refreshDoubts(created._id);
+    } catch (submitError) {
+      showToast(submitError.message || 'Could not create your doubt.', 'error');
     } finally {
       setSubmitting(false);
-    }
-  };
-
-  const handleAskAI = async (e) => {
-    e.preventDefault();
-    if (!form.question.trim() || !form.classId) { showToast('Please enter a question and select a course', 'error'); return; }
-    
-    const selectedClass = enrolledClasses.find(c => c._id === form.classId);
-    const subject = selectedClass?.subject || selectedClass?.name || 'General';
-    const chapter = form.title || 'General';
-    const topic = form.category || 'General';  // Use category as topic for better filtering
-    
-    setAiLoading(true);
-    setAiResponse('');
-    try {
-      const res = await fetch('http://localhost:8000/ask-doubt', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          question: form.question,
-          subject,
-          chapter,
-          topic,  // Added topic parameter
-          student_id: studentEmail || 'student_123',
-          class_id: form.classId
-        })
-      });
-      const data = await res.json();
-      if (res.ok) {
-        setAiResponse(data.answer);
-      } else {
-        showToast(data.detail || 'Failed to get AI response', 'error');
-      }
-    } catch {
-      showToast('Error connecting to AI Tutor', 'error');
-    } finally {
       setAiLoading(false);
     }
   };
 
-  const handleReply = async () => {
-    if (!replyText.trim() || !selectedDoubt) return;
+  const sendReply = async event => {
+    event.preventDefault();
+    if (!replyText.trim() || !selectedDoubt || getDoubtStatus(selectedDoubt) === 'resolved') return;
+
     setReplying(true);
     try {
-      const encoded = encodeURIComponent(studentEmail);
-      const res = await fetch(`${TEACHER_BASE}/student-doubts/${encoded}/${selectedDoubt._id}/reply`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: replyText.trim() })
-      });
-      const data = await res.json();
-      if (data.success) {
-        setSelectedDoubt(data.data);
-        setReplyText('');
-        setTimeout(() => threadEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 100);
-      } else {
-        showToast(data.message || 'Failed to reply', 'error');
-      }
-    } catch {
-      showToast('Error sending reply', 'error');
+      const response = await apiService.replyToStudentDoubt(
+        studentEmail,
+        selectedDoubt._id,
+        replyText.trim()
+      );
+      updateDoubt(response.data);
+      setReplyText('');
+    } catch (replyError) {
+      showToast(replyError.message || 'Could not send your message.', 'error');
     } finally {
       setReplying(false);
     }
   };
 
-  const handleResolve = async () => {
+  const markResolved = async () => {
     if (!selectedDoubt) return;
     try {
-      const encoded = encodeURIComponent(studentEmail);
-      const res = await fetch(`${TEACHER_BASE}/student-doubts/${encoded}/${selectedDoubt._id}/resolve`, { method: 'PUT' });
-      const data = await res.json();
-      if (data.success) {
-        setSelectedDoubt(data.data);
-        setDoubts(prev => prev.map(d => d._id === selectedDoubt._id ? data.data : d));
-        showToast('Doubt marked as resolved! ✅');
-      }
-    } catch { showToast('Error resolving doubt', 'error'); }
+      const response = await apiService.resolveStudentDoubt(studentEmail, selectedDoubt._id);
+      updateDoubt(response.data);
+      setSystemNotice('');
+      showToast('Doubt marked as resolved.');
+    } catch (statusError) {
+      showToast(statusError.message || 'Could not resolve this doubt.', 'error');
+    }
   };
 
-  const handleDeleteDoubt = async (doubtId, fromThread = false) => {
-    if (!window.confirm('Delete this doubt? This cannot be undone.')) return;
+  const updateStatus = async (status, notice) => {
+    if (!selectedDoubt) return;
     try {
-      const encoded = encodeURIComponent(studentEmail);
-      const res = await fetch(`${TEACHER_BASE}/student-doubts/${encoded}/${doubtId}`, { method: 'DELETE' });
-      const data = await res.json();
-      if (data.success) {
-        setDoubts(prev => prev.filter(d => d._id !== doubtId));
-        showToast('Doubt deleted');
-        if (fromThread) setView('list');
-      } else {
-        showToast(data.message || 'Cannot delete', 'error');
-      }
-    } catch { showToast('Error deleting doubt', 'error'); }
+      const response = await apiService.updateStudentDoubtStatus(
+        studentEmail,
+        selectedDoubt._id,
+        status
+      );
+      updateDoubt(response.data);
+      setSystemNotice(notice);
+      showToast(notice);
+    } catch (statusError) {
+      showToast(statusError.message || 'Could not update this doubt.', 'error');
+    }
   };
 
-  const formatTime = (ts) => {
-    if (!ts) return '';
-    const d = new Date(ts), now = new Date();
-    const diff = Math.floor((now - d) / 60000);
-    if (diff < 1) return 'Just now';
-    if (diff < 60) return `${diff}m ago`;
-    if (diff < 1440) return `${Math.floor(diff/60)}h ago`;
-    return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
+  const deleteDoubt = async () => {
+    if (!selectedDoubt || !window.confirm('Delete this doubt? This cannot be undone.')) return;
+    try {
+      await apiService.deleteStudentDoubt(studentEmail, selectedDoubt._id);
+      const remaining = doubts.filter(doubt => doubt._id !== selectedDoubt._id);
+      setDoubts(remaining);
+      setSelectedDoubt(remaining[0] || null);
+      setMobileShowThread(remaining.length > 0);
+      setSystemNotice('');
+      showToast('Doubt deleted.');
+    } catch (deleteError) {
+      showToast(deleteError.message || 'Could not delete this doubt.', 'error');
+    }
   };
 
-  const statusBadge = { pending: 'bg-amber-100 text-amber-700', answered: 'bg-blue-100 text-blue-700', resolved: 'bg-emerald-100 text-emerald-700' };
-  const statusLabel = { pending: '⏳ Pending', answered: '💬 Answered', resolved: '✅ Resolved' };
+  const counts = useMemo(() => ({
+    all: doubts.length,
+    pending: doubts.filter(doubt => getDoubtStatus(doubt) === 'pending').length,
+    answered: doubts.filter(doubt => getDoubtStatus(doubt) === 'answered').length,
+    resolved: doubts.filter(doubt => getDoubtStatus(doubt) === 'resolved').length
+  }), [doubts]);
 
-  const filtered = doubts.filter(d => {
-    const mStatus = filterStatus === 'all' || d.status === filterStatus;
-    const mSearch = !searchTerm || d.title?.toLowerCase().includes(searchTerm.toLowerCase()) || d.subject?.toLowerCase().includes(searchTerm.toLowerCase()) || d.question?.toLowerCase().includes(searchTerm.toLowerCase());
-    return mStatus && mSearch;
+  const filteredDoubts = useMemo(() => {
+    const query = searchTerm.trim().toLowerCase();
+    return doubts.filter(doubt => {
+      const status = getDoubtStatus(doubt);
+      const matchesStatus = filterStatus === 'all' || status === filterStatus;
+      const searchable = [
+        doubt.title,
+        doubt.subject,
+        doubt.topic,
+        doubt.class?.name,
+        doubt.question,
+        getLatestMessage(doubt)
+      ].filter(Boolean).join(' ').toLowerCase();
+      return matchesStatus && (!query || searchable.includes(query));
+    });
+  }, [doubts, filterStatus, searchTerm]);
+
+  const selectedIsResolved = selectedDoubt && getDoubtStatus(selectedDoubt) === 'resolved';
+  const selectedHasAi = selectedDoubt && hasAiAnswer(selectedDoubt);
+  const selectedHasTeacher = selectedDoubt && hasTeacherAnswer(selectedDoubt);
+  const showHandoff = selectedDoubt &&
+    getDoubtStatus(selectedDoubt) === 'answered' &&
+    selectedDoubt.status !== 'escalated' &&
+    selectedHasAi &&
+    !selectedHasTeacher;
+
+  const renderAttachments = files => (files || []).map((file, index) => {
+    const url = apiService.getStudentDoubtAttachmentUrl(file);
+    if (!url) return null;
+    const name = file.originalName || file.filename || `Attachment ${index + 1}`;
+    const isImage = /^image\//i.test(file.mimetype || '') || /\.(png|jpe?g|gif|webp)$/i.test(name);
+    return isImage ? (
+      <a key={`${name}-${index}`} href={url} target="_blank" rel="noreferrer" className="mt-2 block">
+        <img src={url} alt={name} className="max-h-56 max-w-full rounded-xl border border-slate-200 object-contain" />
+      </a>
+    ) : (
+      <a key={`${name}-${index}`} href={url} target="_blank" rel="noreferrer" className="mt-2 inline-flex max-w-full items-center gap-2 rounded-lg border border-slate-200 bg-white/70 px-3 py-2 text-xs font-medium text-indigo-700 hover:bg-white">
+        <span className="truncate">{name}</span>
+      </a>
+    );
   });
 
-  // ── THREAD VIEW ──────────────────────────────────────
-  if (view === 'thread' && selectedDoubt) {
+  const isAiHandoffReply = response => {
+    const responses = selectedDoubt?.responses || [];
+    const lastAiResponse = [...responses].reverse().find(item => item.authorType === 'ai');
+    return showHandoff && response === lastAiResponse;
+  };
+
+  const renderMessage = (message, authorType, createdAt, key, attachments = []) => {
+    const isStudent = authorType === 'student';
+    const isTeacher = authorType === 'teacher';
+    const name = isStudent ? 'You' : isTeacher ? 'Teacher' : 'AI Tutor';
+    const bubbleClass = isStudent
+      ? 'rounded-br-sm bg-indigo-600 text-white'
+      : isTeacher
+        ? 'rounded-bl-sm border border-emerald-100 bg-emerald-50 text-slate-800'
+        : 'rounded-bl-sm border border-violet-100 bg-violet-50 text-slate-800';
+    const badgeClass = isTeacher
+      ? 'bg-emerald-100 text-emerald-800'
+      : isStudent
+        ? 'bg-indigo-100 text-indigo-800'
+        : 'bg-violet-100 text-violet-800';
+
     return (
-      <div className="max-w-3xl mx-auto px-4 py-6 h-full flex flex-col">
-        {toast && <div className={`fixed top-4 right-4 z-50 px-5 py-3 rounded-xl shadow-lg text-white font-medium ${toast.type === 'error' ? 'bg-red-500' : 'bg-emerald-500'}`}>{toast.msg}</div>}
-        {/* Thread Header */}
-        <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-5 mb-4">
-          <div className="flex items-start justify-between mb-2">
-            <button onClick={() => { setView('list'); fetchDoubts(); }} className="flex items-center gap-1.5 text-gray-500 hover:text-gray-800 text-sm font-medium mb-3">
-              <ArrowLeftIcon className="w-4 h-4" />  Back to doubts
-            </button>
-            <div className="flex items-center gap-2">
-              {/* Student can delete any of their own doubts */}
-              <button
-                onClick={() => handleDeleteDoubt(selectedDoubt._id, true)}
-                className="flex items-center gap-1.5 text-red-500 hover:text-red-700 hover:bg-red-50 px-3 py-1.5 rounded-xl text-xs font-medium transition-colors"
-              >
-                <TrashIcon className="w-3.5 h-3.5" />
-                Delete
-              </button>
-              <span className={`px-3 py-1 rounded-full text-xs font-semibold ${statusBadge[selectedDoubt.status] || statusBadge.pending}`}>
-                {statusLabel[selectedDoubt.status] || selectedDoubt.status}
+      <div key={key} className={`flex ${isStudent ? 'justify-end' : 'justify-start'}`}>
+        <div className={`flex max-w-[88%] gap-3 ${isStudent ? 'flex-row-reverse' : ''}`}>
+          <div className={`mt-5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-sm font-bold ${isTeacher ? 'bg-emerald-100 text-emerald-700' : isStudent ? 'bg-indigo-100 text-indigo-700' : 'bg-violet-100 text-violet-700'}`}>
+            {isTeacher ? 'T' : isStudent ? studentName.charAt(0).toUpperCase() : <SparklesIcon className="h-4 w-4" />}
+          </div>
+          <div className={`flex min-w-0 flex-col ${isStudent ? 'items-end' : 'items-start'}`}>
+            <div className={`mb-1 flex flex-wrap items-center gap-2 ${isStudent ? 'justify-end' : ''}`}>
+              <span className="text-xs font-semibold text-slate-700">{name}</span>
+              <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${badgeClass}`}>
+                {isTeacher ? 'Teacher ✓' : isStudent ? 'You' : 'AI Tutor ✨'}
               </span>
+              <time className="text-[10px] text-slate-400">{formatMessageTime(createdAt)}</time>
+            </div>
+            <div className={`max-w-full whitespace-pre-wrap break-words rounded-2xl px-4 py-3 text-sm leading-relaxed ${bubbleClass}`}>
+              {message}
+              {renderAttachments(attachments)}
             </div>
           </div>
-          <h2 className="text-xl font-bold text-gray-900 mb-1">{selectedDoubt.title}</h2>
-          <div className="flex flex-wrap gap-2 text-xs text-gray-500">
-            <span className="bg-blue-50 text-blue-700 px-2 py-0.5 rounded-full font-medium">{selectedDoubt.subject}</span>
-            <span className="bg-gray-100 text-gray-600 px-2 py-0.5 rounded-full">{CATEGORY_EMOJI[selectedDoubt.category]} {selectedDoubt.category}</span>
-            <span>{formatTime(selectedDoubt.createdAt)}</span>
-            <span>• {selectedDoubt.views || 0} views</span>
-          </div>
-        </div>
-
-        {/* Thread Messages */}
-        <div className="flex-1 bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden flex flex-col">
-          <div className="flex-1 overflow-y-auto p-5 space-y-4 max-h-[60vh]">
-            {/* Original question */}
-            <div className="flex gap-3">
-              <div className="w-9 h-9 rounded-full bg-indigo-600 flex items-center justify-center text-white font-bold text-sm flex-shrink-0">
-                {studentName.charAt(0).toUpperCase()}
-              </div>
-              <div className="flex-1">
-                <div className="flex items-center gap-2 mb-1">
-                  <span className="text-sm font-semibold text-gray-900">{studentName}</span>
-                  <span className="text-xs bg-indigo-100 text-indigo-700 px-1.5 py-0.5 rounded-full">You</span>
-                  <span className="text-xs text-gray-400">{formatTime(selectedDoubt.createdAt)}</span>
-                </div>
-                <div className="bg-indigo-50 border border-indigo-100 rounded-2xl rounded-tl-none px-4 py-3">
-                  <p className="text-gray-800 text-sm leading-relaxed">{selectedDoubt.question}</p>
-                </div>
-              </div>
-            </div>
-
-            {/* Responses */}
-            {(selectedDoubt.responses || []).map((r, i) => (
-              <div key={r._id || i} className={`flex gap-3 ${r.authorType === 'student' ? 'flex-row-reverse' : ''}`}>
-                <div className={`w-9 h-9 rounded-full flex items-center justify-center text-white font-bold text-sm flex-shrink-0 ${r.authorType === 'teacher' ? 'bg-emerald-600' : 'bg-indigo-600'}`}>
-                  {r.authorType === 'teacher' ? '👩‍🏫' : studentName.charAt(0).toUpperCase()}
-                </div>
-                <div className={`max-w-[75%] ${r.authorType === 'student' ? 'items-end' : 'items-start'} flex flex-col`}>
-                  <div className={`flex items-center gap-2 mb-1 ${r.authorType === 'student' ? 'flex-row-reverse' : ''}`}>
-                    <span className="text-sm font-semibold text-gray-900">{r.author}</span>
-                    <span className={`text-xs px-1.5 py-0.5 rounded-full ${r.authorType === 'teacher' ? 'bg-emerald-100 text-emerald-700' : 'bg-indigo-100 text-indigo-700'}`}>
-                      {r.authorType === 'teacher' ? 'Teacher' : 'You'}
-                    </span>
-                    <span className="text-xs text-gray-400">{formatTime(r.createdAt)}</span>
-                  </div>
-                  <div className={`px-4 py-3 rounded-2xl text-sm leading-relaxed ${r.authorType === 'teacher' ? 'bg-emerald-50 border border-emerald-100 rounded-tl-none text-gray-800' : 'bg-indigo-600 text-white rounded-tr-none'}`}>
-                    {r.message}
-                  </div>
-                </div>
-              </div>
-            ))}
-            <div ref={threadEndRef} />
-          </div>
-
-          {/* Reply Box */}
-          {selectedDoubt.status !== 'resolved' ? (
-            <div className="border-t border-gray-100 p-4">
-              <div className="flex gap-3">
-                <textarea
-                  value={replyText}
-                  onChange={e => setReplyText(e.target.value)}
-                  onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleReply(); } }}
-                  placeholder="Type a follow-up message... (Enter to send)"
-                  rows={2}
-                  className="flex-1 px-4 py-2.5 border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 resize-none text-sm"
-                />
-                <button onClick={handleReply} disabled={!replyText.trim() || replying} className="px-4 py-2.5 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 disabled:opacity-40 transition-colors">
-                  {replying ? <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" /> : <PaperAirplaneIcon className="w-5 h-5" />}
-                </button>
-              </div>
-              <button onClick={handleResolve} className="mt-3 w-full flex items-center justify-center gap-2 py-2.5 border-2 border-dashed border-emerald-300 text-emerald-700 rounded-xl hover:bg-emerald-50 transition-colors text-sm font-medium">
-                <CheckCircleIcon className="w-4 h-4" />
-                Mark as Resolved
-              </button>
-            </div>
-          ) : (
-            <div className="border-t border-gray-100 p-4 text-center text-emerald-600 font-medium text-sm">
-              ✅ This doubt has been resolved!
-            </div>
-          )}
         </div>
       </div>
     );
-  }
+  };
 
-  // ── ASK NEW DOUBT ────────────────────────────────────
-  if (view === 'ask') {
-    return (
-      <div className="max-w-2xl mx-auto px-4 py-6">
-        {toast && <div className={`fixed top-4 right-4 z-50 px-5 py-3 rounded-xl shadow-lg text-white font-medium ${toast.type === 'error' ? 'bg-red-500' : 'bg-emerald-500'}`}>{toast.msg}</div>}
-        <div className="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden">
-          <div className="bg-gradient-to-r from-indigo-600 to-purple-600 p-6 text-white">
-            <div className="flex items-center justify-between">
+  return (
+    <div className="h-[calc(100vh-3.25rem)] min-h-[480px] w-full overflow-hidden bg-slate-100 lg:h-[calc(100vh-4rem)]">
+      {toast && (
+        <div role="status" className={`fixed right-4 top-4 z-[70] max-w-sm rounded-xl px-4 py-3 text-sm font-medium text-white shadow-lg ${toast.type === 'error' ? 'bg-rose-600' : 'bg-emerald-600'}`}>
+          {toast.message}
+        </div>
+      )}
+
+      <div className="flex h-full min-h-0 flex-col overflow-hidden border-y border-slate-200 bg-white lg:flex-row lg:border-x">
+        <aside className={`min-h-0 w-full flex-col border-b border-slate-200 bg-white lg:w-[32%] lg:min-w-[300px] lg:border-b-0 lg:border-r ${mobileShowThread ? 'hidden lg:flex' : 'flex'}`}>
+          <header className="border-b border-slate-100 px-5 pb-4 pt-5">
+            <div className="flex items-center justify-between gap-3">
               <div>
-                <h2 className="text-xl font-bold">Ask a Doubt</h2>
-                <p className="text-indigo-200 text-sm mt-0.5">Your teacher will respond as soon as possible</p>
+                <h1 className="text-xl font-bold tracking-tight text-slate-900">My Doubts</h1>
+                <p className="mt-1 text-xs text-slate-500">Questions and teacher replies</p>
               </div>
-              <button onClick={() => setView('list')} className="p-2 rounded-xl hover:bg-white/20 transition-colors">
-                <XMarkIcon className="w-5 h-5" />
+              <button onClick={openAskModal} className="inline-flex shrink-0 items-center gap-2 rounded-xl bg-indigo-600 px-3 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700">
+                <PlusCircleIcon className="h-5 w-5" />
+                <span>Ask a Doubt</span>
               </button>
             </div>
-          </div>
-
-          <form onSubmit={handleSubmitDoubt} className="p-6 space-y-5">
-            {/* Title */}
-            <div>
-              <label className="block text-sm font-semibold text-gray-700 mb-1.5">Question Title <span className="text-red-500">*</span></label>
+            <div className="relative mt-4">
+              <MagnifyingGlassIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <input
-                type="text"
-                value={form.title}
-                onChange={e => setForm(p => ({ ...p, title: e.target.value }))}
-                placeholder="e.g. How to solve quadratic equations?"
-                className="w-full px-4 py-2.5 border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 text-sm"
-                required
+                type="search"
+                value={searchTerm}
+                onChange={event => setSearchTerm(event.target.value)}
+                placeholder="Search doubts..."
+                aria-label="Search doubts"
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2.5 pl-9 pr-3 text-sm outline-none transition focus:border-indigo-300 focus:bg-white focus:ring-2 focus:ring-indigo-100"
               />
             </div>
-
-            {/* Question */}
-            <div>
-              <label className="block text-sm font-semibold text-gray-700 mb-1.5">Detailed Question <span className="text-red-500">*</span></label>
-              <textarea
-                value={form.question}
-                onChange={e => setForm(p => ({ ...p, question: e.target.value }))}
-                placeholder="Describe your doubt in detail. Include what you've tried and what you're confused about..."
-                rows={5}
-                className="w-full px-4 py-2.5 border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 text-sm resize-none"
-                required
-              />
+            <div className="mt-3 flex gap-1.5 overflow-x-auto pb-1">
+              {FILTERS.map(filter => (
+                <button
+                  key={filter.value}
+                  onClick={() => setFilterStatus(filter.value)}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition ${filterStatus === filter.value ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}
+                >
+                  {filter.label}
+                  <span className={`rounded-full px-1.5 py-0.5 text-[10px] ${filterStatus === filter.value ? 'bg-white/20 text-white' : 'bg-white text-slate-500'}`}>
+                    {counts[filter.value]}
+                  </span>
+                </button>
+              ))}
             </div>
+          </header>
 
-            {/* Course selector (replaces manual subject entry) */}
-            <div>
-              <label className="block text-sm font-semibold text-gray-700 mb-1.5">
-                Course <span className="text-red-500">*</span>
-              </label>
-              {classesLoading ? (
-                <div className="flex items-center gap-2 text-sm text-gray-500 py-2.5 px-4 border border-gray-300 rounded-xl bg-gray-50">
-                  <div className="w-4 h-4 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin" />
-                  Loading your courses...
+          <div className="min-h-0 flex-1 overflow-y-auto p-3">
+            {loading ? (
+              <div className="flex h-40 items-center justify-center">
+                <div className="h-8 w-8 animate-spin rounded-full border-2 border-indigo-600 border-t-transparent" />
+              </div>
+            ) : error ? (
+              <div className="rounded-xl border border-rose-100 bg-rose-50 p-4 text-sm text-rose-700">
+                <p>{error}</p>
+                <button onClick={() => refreshDoubts(selectedDoubt?._id)} className="mt-2 font-semibold underline">Try again</button>
+              </div>
+            ) : filteredDoubts.length === 0 ? (
+              <div className="px-4 py-10 text-center">
+                <ChatBubbleLeftRightIcon className="mx-auto h-9 w-9 text-slate-300" />
+                <p className="mt-3 text-sm font-semibold text-slate-700">
+                  {doubts.length ? 'No doubts match this filter.' : 'No doubts yet'}
+                </p>
+                <p className="mt-1 text-xs text-slate-500">
+                  {doubts.length ? 'Try another filter or search.' : 'Ask a question to start a conversation.'}
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {filteredDoubts.map(doubt => {
+                  const isSelected = selectedDoubt?._id === doubt._id;
+                  const className = doubt.class?.name || doubt.subject || 'Course';
+                  const preview = getLatestMessage(doubt);
+                  const latest = (doubt.responses || []).slice(-1)[0];
+                  const timestamp = latest?.createdAt || doubt.updatedAt || doubt.createdAt;
+                  return (
+                    <button
+                      key={doubt._id}
+                      onClick={() => selectDoubt(doubt)}
+                      className={`w-full rounded-xl border p-3 text-left transition ${isSelected ? 'border-indigo-200 bg-indigo-50/80 shadow-sm' : 'border-transparent hover:border-slate-200 hover:bg-slate-50'}`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-slate-900">{doubt.title}</h2>
+                        <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1 ring-inset ${getStatusClass(doubt)}`}>
+                          {getStatusLabel(doubt)}
+                        </span>
+                      </div>
+                      <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5">
+                        <span className="max-w-full truncate rounded-full bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700">{className}</span>
+                        {doubt.topic && <span className="max-w-full truncate rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">{doubt.topic}</span>}
+                      </div>
+                      <div className="mt-2 flex items-center justify-between gap-2">
+                        <p className="min-w-0 flex-1 truncate text-xs text-slate-500">{preview}</p>
+                        <time className="shrink-0 text-[10px] text-slate-400">{formatTime(timestamp)}</time>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </aside>
+
+        <main className={`min-h-0 min-w-0 flex-1 flex-col bg-slate-50 ${mobileShowThread ? 'flex' : 'hidden lg:flex'}`}>
+          {selectedDoubt ? (
+            <>
+              <header className="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3 sm:px-6">
+                <div className="flex min-w-0 items-center gap-3">
+                  <button
+                    onClick={() => setMobileShowThread(false)}
+                    aria-label="Back to doubts"
+                    className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 lg:hidden"
+                  >
+                    <ArrowLeftIcon className="h-5 w-5" />
+                  </button>
+                  <div className="min-w-0">
+                    <h2 className="truncate text-base font-bold text-slate-900 sm:text-lg">{selectedDoubt.title}</h2>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                      <span className="max-w-[180px] truncate rounded-full bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700">{selectedDoubt.class?.name || selectedDoubt.subject || 'Course'}</span>
+                      {selectedDoubt.topic && <span className="max-w-[180px] truncate rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">{selectedDoubt.topic}</span>}
+                      <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1 ring-inset ${getStatusClass(selectedDoubt)}`}>{getStatusLabel(selectedDoubt)}</span>
+                    </div>
+                  </div>
                 </div>
-              ) : enrolledClasses.length === 0 ? (
-                <div className="py-2.5 px-4 border border-amber-200 rounded-xl bg-amber-50 text-sm text-amber-700">
-                  ⚠️ You are not enrolled in any class yet. Ask your teacher for a class code.
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {selectedIsResolved ? (
+                    <button onClick={() => updateStatus('pending', 'This doubt has been reopened and sent to your teacher.')} className="rounded-lg border border-indigo-200 px-3 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-50 sm:text-sm">
+                      Reopen
+                    </button>
+                  ) : (
+                    <button onClick={markResolved} className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 px-3 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 sm:text-sm">
+                      <CheckCircleIcon className="h-4 w-4" />
+                      <span className="hidden sm:inline">Mark Resolved</span>
+                      <span className="sm:hidden">Resolve</span>
+                    </button>
+                  )}
+                  <details className="relative">
+                    <summary aria-label="More thread actions" className="flex h-9 w-9 cursor-pointer list-none items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 [&::-webkit-details-marker]:hidden">
+                      <EllipsisHorizontalIcon className="h-5 w-5" />
+                    </summary>
+                    <div className="absolute right-0 top-10 z-20 w-40 rounded-xl border border-slate-200 bg-white p-1 shadow-xl">
+                      <button onClick={deleteDoubt} className="w-full rounded-lg px-3 py-2 text-left text-sm font-medium text-rose-600 hover:bg-rose-50">Delete doubt</button>
+                    </div>
+                  </details>
                 </div>
+              </header>
+
+              <section className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-8">
+                <div className="mx-auto max-w-3xl space-y-5">
+                  {renderMessage(
+                    selectedDoubt.question,
+                    'student',
+                    selectedDoubt.createdAt,
+                    `question-${selectedDoubt._id}`,
+                    selectedDoubt.attachments
+                  )}
+                  {(selectedDoubt.responses || []).map((response, index) => (
+                    <React.Fragment key={response._id || `${response.authorType}-${index}`}>
+                      {renderMessage(
+                        response.message,
+                        response.authorType || 'teacher',
+                        response.createdAt,
+                        response._id || `response-${index}`,
+                        response.attachments
+                      )}
+                      {isAiHandoffReply(response) && (
+                        <div className="ml-auto mr-11 flex max-w-[88%] flex-wrap gap-2">
+                          <button onClick={markResolved} className="rounded-lg border border-emerald-200 bg-white px-3 py-2 text-xs font-semibold text-emerald-700 shadow-sm hover:bg-emerald-50">
+                            ✓ Got it! Mark Resolved
+                          </button>
+                          <button onClick={() => updateStatus('escalated', 'Your question has been sent to your teacher.')} className="rounded-lg border border-indigo-200 bg-white px-3 py-2 text-xs font-semibold text-indigo-700 shadow-sm hover:bg-indigo-50">
+                            ✋ Still confused? Ask Teacher
+                          </button>
+                        </div>
+                      )}
+                    </React.Fragment>
+                  ))}
+                  {aiLoading && (
+                    <div className="flex items-center gap-3">
+                      <div className="flex h-8 w-8 items-center justify-center rounded-full bg-violet-100 text-violet-700"><SparklesIcon className="h-4 w-4" /></div>
+                      <div className="rounded-2xl rounded-bl-sm border border-violet-100 bg-violet-50 px-4 py-3 text-sm text-violet-700">AI Tutor is thinking…</div>
+                    </div>
+                  )}
+                  {systemNotice && (
+                    <div role="status" className="mx-auto max-w-xl rounded-xl border border-indigo-100 bg-indigo-50 px-4 py-3 text-center text-xs font-medium text-indigo-800">
+                      {systemNotice}
+                    </div>
+                  )}
+                  <div ref={threadEndRef} />
+                </div>
+              </section>
+
+              <footer className="shrink-0 border-t border-slate-200 bg-white px-4 py-3 sm:px-6">
+                {selectedIsResolved ? (
+                  <div className="flex items-center justify-between gap-3 rounded-xl bg-emerald-50 px-4 py-3">
+                    <p className="text-sm font-medium text-emerald-800">This doubt is resolved.</p>
+                    <button onClick={() => updateStatus('pending', 'This doubt has been reopened and sent to your teacher.')} className="shrink-0 rounded-lg bg-white px-3 py-2 text-xs font-semibold text-indigo-700 shadow-sm ring-1 ring-indigo-100 hover:bg-indigo-50">
+                      Reopen
+                    </button>
+                  </div>
+                ) : (
+                  <form onSubmit={sendReply} className="mx-auto flex max-w-3xl items-center gap-2">
+                    <input
+                      value={replyText}
+                      onChange={event => setReplyText(event.target.value)}
+                      placeholder="Type a follow-up message... (Enter to send)"
+                      aria-label="Type a follow-up message"
+                      className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm outline-none transition focus:border-indigo-300 focus:bg-white focus:ring-2 focus:ring-indigo-100"
+                    />
+                    <button type="submit" disabled={!replyText.trim() || replying} className="inline-flex shrink-0 items-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50">
+                      <PaperAirplaneIcon className="h-4 w-4" />
+                      <span className="hidden sm:inline">{replying ? 'Sending…' : 'Send'}</span>
+                    </button>
+                  </form>
+                )}
+              </footer>
+            </>
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
+              {error ? (
+                <>
+                  <ExclamationTriangleIcon className="h-10 w-10 text-amber-500" />
+                  <p className="mt-3 text-sm font-semibold text-slate-800">{error}</p>
+                  <button onClick={() => refreshDoubts()} className="mt-3 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white">Try again</button>
+                </>
               ) : (
+                <>
+                  <ChatBubbleLeftRightIcon className="h-12 w-12 text-slate-300" />
+                  <h2 className="mt-4 text-lg font-bold text-slate-800">Your doubt workspace</h2>
+                  <p className="mt-1 max-w-sm text-sm text-slate-500">Choose a conversation from the list or ask a new question.</p>
+                  <button onClick={openAskModal} className="mt-4 inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">
+                    <PlusCircleIcon className="h-4 w-4" /> Ask a Doubt
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </main>
+      </div>
+
+      {showAskModal && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/45 p-4" role="presentation">
+          <section role="dialog" aria-modal="true" aria-labelledby="ask-doubt-title" className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl bg-white shadow-2xl">
+            <header className="flex items-start justify-between border-b border-slate-100 px-5 py-4 sm:px-6">
+              <div>
+                <h2 id="ask-doubt-title" className="text-lg font-bold text-slate-900">Ask a Doubt</h2>
+                <p className="mt-1 text-xs text-slate-500">Choose a class and tell us what you’re stuck on.</p>
+              </div>
+              <button onClick={() => setShowAskModal(false)} aria-label="Close dialog" className="rounded-lg p-2 text-slate-400 hover:bg-slate-100 hover:text-slate-700">
+                <XMarkIcon className="h-5 w-5" />
+              </button>
+            </header>
+            <div className="space-y-4 p-5 sm:p-6">
+              <label className="block text-sm font-semibold text-slate-700">
+                Course / Class <span className="text-rose-500">*</span>
                 <select
                   value={form.classId}
-                  onChange={e => setForm(p => ({ ...p, classId: e.target.value }))}
-                  className="w-full px-3 py-2.5 border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 text-sm"
-                  required
+                  onChange={event => setForm(current => ({ ...current, classId: event.target.value }))}
+                  disabled={classesLoading || enrolledClasses.length === 0}
+                  className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm font-normal outline-none focus:border-indigo-300 focus:ring-2 focus:ring-indigo-100 disabled:bg-slate-50"
                 >
-                  {enrolledClasses.map(c => (
-                    <option key={c._id} value={c._id}>
-                      {c.name}{c.grade ? ` (${c.grade})` : ''}{c.subject ? ` — ${c.subject}` : ''}
+                  <option value="">{classesLoading ? 'Loading your classes…' : 'Select a class'}</option>
+                  {enrolledClasses.map(classItem => (
+                    <option key={classItem._id} value={classItem._id}>
+                      {classItem.name}{classItem.subject ? ` · ${classItem.subject}` : ''}
                     </option>
                   ))}
                 </select>
+              </label>
+              {classesError && <p role="alert" className="text-sm text-rose-600">{classesError}</p>}
+              {!classesLoading && !classesError && enrolledClasses.length === 0 && (
+                <p className="rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-800">You are not enrolled in a class yet. Join a class before asking a doubt.</p>
               )}
-            </div>
 
-            {/* Category */}
-            <div>
-              <label className="block text-sm font-semibold text-gray-700 mb-1.5">Category</label>
-              <select value={form.category} onChange={e => setForm(p => ({ ...p, category: e.target.value }))}
-                className="w-full px-3 py-2.5 border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 text-sm">
-                {CATEGORIES.map(c => <option key={c} value={c}>{CATEGORY_EMOJI[c]} {c.charAt(0).toUpperCase()+c.slice(1)}</option>)}
-              </select>
-            </div>
+              <label className="block text-sm font-semibold text-slate-700">
+                Topic <span className="font-normal text-slate-400">optional</span>
+                <input
+                  value={form.topic}
+                  onChange={event => setForm(current => ({ ...current, topic: event.target.value }))}
+                  maxLength={120}
+                  placeholder="e.g., Chapter 4 - Quadratic Equations"
+                  className="mt-1.5 w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm font-normal outline-none focus:border-indigo-300 focus:ring-2 focus:ring-indigo-100"
+                />
+              </label>
 
-            {/* Priority */}
-            <div>
-              <label className="block text-sm font-semibold text-gray-700 mb-1.5">Priority</label>
-              <div className="flex gap-3">
-                {PRIORITIES.map(p => (
-                  <button key={p} type="button" onClick={() => setForm(f => ({ ...f, priority: p }))}
-                    className={`flex-1 py-2 rounded-xl border-2 text-sm font-medium transition-all ${form.priority === p ? (p==='high'?'border-red-500 bg-red-50 text-red-700':p==='medium'?'border-yellow-500 bg-yellow-50 text-yellow-700':'border-green-500 bg-green-50 text-green-700') : 'border-gray-200 text-gray-500 hover:border-gray-300'}`}>
-                    {p==='high'?'🔴':p==='medium'?'🟡':'🟢'} {p.charAt(0).toUpperCase()+p.slice(1)}
-                  </button>
-                ))}
-              </div>
-            </div>
+              <label className="block text-sm font-semibold text-slate-700">
+                Question <span className="text-rose-500">*</span>
+                <textarea
+                  value={form.question}
+                  onChange={event => setForm(current => ({ ...current, question: event.target.value }))}
+                  maxLength={2000}
+                  rows={5}
+                  placeholder="Describe what you’re confused about and what you’ve tried so far…"
+                  className="mt-1.5 w-full resize-y rounded-xl border border-slate-200 px-3 py-2.5 text-sm font-normal leading-relaxed outline-none focus:border-indigo-300 focus:ring-2 focus:ring-indigo-100"
+                />
+              </label>
 
-            <div className="flex flex-col gap-3">
-              <button type="button" onClick={handleAskAI} disabled={aiLoading || !form.question.trim()}
-                className="w-full flex items-center justify-center gap-2 bg-gradient-to-r from-purple-600 to-indigo-600 text-white py-3 rounded-xl font-semibold hover:opacity-90 disabled:opacity-50 transition-all shadow-md">
-                {aiLoading ? <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin" /> : <span className="text-xl">✨</span>}
-                Ask AI Tutor First
-              </button>
-              
-              <div className="relative flex items-center py-2">
-                <div className="flex-grow border-t border-gray-200"></div>
-                <span className="flex-shrink-0 mx-4 text-gray-400 text-sm">or</span>
-                <div className="flex-grow border-t border-gray-200"></div>
-              </div>
-
-              <button type="submit" disabled={submitting || !form.title.trim() || !form.question.trim()}
-                className="w-full flex items-center justify-center gap-2 bg-white text-indigo-600 border-2 border-indigo-600 py-3 rounded-xl font-semibold hover:bg-indigo-50 disabled:opacity-50 transition-colors">
-                {submitting ? <div className="w-5 h-5 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" /> : <PaperAirplaneIcon className="w-5 h-5" />}
-                Send to Teacher
-              </button>
-            </div>
-            
-            {aiResponse && (
-              <div className="mt-6 bg-purple-50 border border-purple-200 rounded-xl p-5">
-                <div className="flex items-center gap-2 mb-3">
-                  <span className="text-xl">✨</span>
-                  <h3 className="font-bold text-purple-900">AI Tutor Response</h3>
-                </div>
-                <p className="text-purple-800 text-sm whitespace-pre-wrap leading-relaxed">{aiResponse}</p>
-              </div>
-            )}
-          </form>
-        </div>
-      </div>
-    );
-  }
-
-  // ── DOUBTS LIST ──────────────────────────────────────
-  const pending = doubts.filter(d => d.status === 'pending').length;
-  const answered = doubts.filter(d => d.status === 'answered').length;
-  const resolved = doubts.filter(d => d.status === 'resolved').length;
-
-  return (
-    <div className="max-w-4xl mx-auto px-4 py-6">
-      {toast && <div className={`fixed top-4 right-4 z-50 px-5 py-3 rounded-xl shadow-lg text-white font-medium ${toast.type === 'error' ? 'bg-red-500' : 'bg-emerald-500'}`}>{toast.msg}</div>}
-
-      {/* Header */}
-      <div className="mb-6 flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-gray-900">My Doubts</h1>
-          <p className="text-gray-500 text-sm mt-0.5">Ask questions, get answers from your teacher</p>
-        </div>
-        <button onClick={() => setView('ask')} className="flex items-center gap-2 bg-indigo-600 text-white px-5 py-2.5 rounded-xl hover:bg-indigo-700 font-semibold transition-colors shadow-sm">
-          <PlusCircleIcon className="w-5 h-5" />
-          Ask a Doubt
-        </button>
-      </div>
-
-      {/* Stats */}
-      <div className="grid grid-cols-3 gap-4 mb-6">
-        {[{label:'Pending', value:pending, icon:'⏳', color:'amber'}, {label:'Answered', value:answered, icon:'💬', color:'blue'}, {label:'Resolved', value:resolved, icon:'✅', color:'emerald'}].map(s => (
-          <div key={s.label} className={`bg-white rounded-xl border-2 border-${s.color}-100 p-4 flex items-center gap-4`}>
-            <span className="text-2xl">{s.icon}</span>
-            <div>
-              <p className="text-xl font-bold text-gray-900">{s.value}</p>
-              <p className={`text-xs font-medium text-${s.color}-600`}>{s.label}</p>
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {/* Search + Filter */}
-      <div className="flex gap-3 mb-5">
-        <div className="flex-1 relative">
-          <MagnifyingGlassIcon className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-          <input type="text" placeholder="Search doubts..." value={searchTerm} onChange={e => setSearchTerm(e.target.value)}
-            className="w-full pl-10 pr-4 py-2.5 border border-gray-300 rounded-xl focus:ring-2 focus:ring-indigo-500 text-sm" />
-        </div>
-        <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)} className="border border-gray-300 rounded-xl px-4 py-2.5 text-sm focus:ring-2 focus:ring-indigo-500">
-          <option value="all">All</option>
-          <option value="pending">⏳ Pending</option>
-          <option value="answered">💬 Answered</option>
-          <option value="resolved">✅ Resolved</option>
-        </select>
-      </div>
-
-      {/* Doubt Cards */}
-      {loading ? (
-        <div className="flex justify-center py-16"><div className="animate-spin rounded-full h-10 w-10 border-b-2 border-indigo-600" /></div>
-      ) : !studentEmail ? (
-        <div className="bg-white rounded-2xl p-12 text-center border border-gray-200 shadow-sm">
-          <ExclamationTriangleIcon className="w-12 h-12 text-amber-400 mx-auto mb-3" />
-          <p className="text-gray-700 font-medium">Please log in to access doubt resolution</p>
-        </div>
-      ) : filtered.length === 0 ? (
-        <div className="bg-white rounded-2xl p-12 text-center border border-gray-200 shadow-sm">
-          <ChatBubbleLeftRightIcon className="w-12 h-12 text-gray-300 mx-auto mb-3" />
-          <h3 className="font-semibold text-gray-900 mb-1">No doubts found</h3>
-          <p className="text-gray-500 text-sm mb-4">{doubts.length === 0 ? 'You haven\'t asked any doubts yet.' : 'Try changing your filter.'}</p>
-          {doubts.length === 0 && (
-            <button onClick={() => setView('ask')} className="inline-flex items-center gap-2 bg-indigo-600 text-white px-4 py-2 rounded-xl text-sm font-medium hover:bg-indigo-700">
-              <PlusCircleIcon className="w-4 h-4" /> Ask your first doubt
-            </button>
-          )}
-        </div>
-      ) : (
-        <div className="space-y-3">
-          {filtered.map(d => (
-            <div key={d._id} className="bg-white rounded-2xl border border-gray-200 shadow-sm hover:shadow-md hover:border-indigo-200 transition-all">
-              {/* Clickable card body → opens thread */}
-              <div onClick={() => { setSelectedDoubt(d); setView('thread'); fetchThread(d._id); }} className="cursor-pointer p-5">
-                <div className="flex items-start justify-between mb-2">
-                  <div className="flex-1 pr-4">
-                    <h3 className="font-semibold text-gray-900 mb-0.5 line-clamp-1">{d.title}</h3>
-                    <p className="text-gray-500 text-sm line-clamp-2">{d.question}</p>
-                  </div>
-                  <span className={`flex-shrink-0 px-2.5 py-1 rounded-full text-xs font-semibold ${statusBadge[d.status] || statusBadge.pending}`}>
-                    {statusLabel[d.status] || d.status}
-                  </span>
-                </div>
-                <div className="flex items-center gap-3 text-xs text-gray-400">
-                  <span className="bg-blue-50 text-blue-700 px-2 py-0.5 rounded-full font-medium">{d.subject}</span>
-                  <span>{CATEGORY_EMOJI[d.category]} {d.category}</span>
-                  <span className="ml-auto">{d.responses?.length || 0} replies • {formatTime(d.createdAt)}</span>
-                </div>
-                {d.status === 'answered' && d.responses?.length > 0 && (
-                  <div className="mt-3 bg-emerald-50 border border-emerald-100 rounded-xl px-3 py-2 text-xs text-emerald-700">
-                    💬 Teacher replied — click to view
-                  </div>
-                )}
-              </div>
-              {/* Delete button row — always visible for the student */}
-              <div className="px-5 pb-3 pt-0 flex justify-end border-t border-gray-50">
+              <div className="space-y-2 border-t border-slate-100 pt-4">
                 <button
-                  onClick={(e) => { e.stopPropagation(); handleDeleteDoubt(d._id, false); }}
-                  className="flex items-center gap-1.5 text-red-400 hover:text-red-600 hover:bg-red-50 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors"
+                  type="button"
+                  onClick={() => submitDoubt('ai')}
+                  disabled={submitting || classesLoading || !form.classId || !form.question.trim()}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 px-4 py-3 text-sm font-semibold text-white shadow-sm transition hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  <TrashIcon className="w-3.5 h-3.5" />
-                  Delete
+                  <SparklesIcon className="h-5 w-5" />
+                  {aiLoading ? 'Getting an AI response…' : submitting ? 'Creating your doubt…' : '✨ Ask AI Tutor First'}
                 </button>
+                <button
+                  type="button"
+                  onClick={() => submitDoubt('teacher')}
+                  disabled={submitting || classesLoading || !form.classId || !form.question.trim()}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-200 bg-white px-4 py-3 text-sm font-semibold text-indigo-700 transition hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {submitting && !aiLoading ? 'Sending…' : 'Send Directly to Teacher'}
+                </button>
+                <p className="text-center text-[11px] text-slate-400">File attachments aren’t supported by the current doubt upload API.</p>
               </div>
             </div>
-          ))}
+          </section>
         </div>
       )}
     </div>

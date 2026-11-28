@@ -13,7 +13,6 @@ const protect = async (req, res, next) => {
 
     // Check if token exists
     if (!token) {
-      console.log('❌ No token provided in request');
       return res.status(401).json({
         success: false,
         message: 'Access denied. No token provided.'
@@ -31,13 +30,11 @@ const protect = async (req, res, next) => {
       }
       
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      console.log('✅ Token decoded successfully:', { id: decoded.id, email: decoded.email });
       
       // Get user from token
       const user = await User.findById(decoded.id).select('-password');
       
       if (!user) {
-        console.log('❌ User not found for token:', decoded.id);
         return res.status(401).json({
           success: false,
           message: 'Token is valid but user not found'
@@ -45,7 +42,6 @@ const protect = async (req, res, next) => {
       }
 
       if (!user.isActive) {
-        console.log('❌ User account is deactivated:', user.email);
         return res.status(401).json({
           success: false,
           message: 'User account is deactivated'
@@ -54,7 +50,6 @@ const protect = async (req, res, next) => {
 
       // Add user to request object
       req.user = user;
-      console.log('✅ User authenticated:', user.email);
       next();
     } catch (error) {
       console.error('❌ Token verification error:', error.message);

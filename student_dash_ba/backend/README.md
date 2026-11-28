@@ -106,6 +106,7 @@ A complete, production-ready backend for the EduPlatform educational learning ma
 - `PUT /:id/bookmark` - Bookmark doubt
 
 ### Progress (`/api/progress`)
+- `GET /` - Get real learning analytics; accepts `classId=all|<id>` and `timeframe=7d|30d|all`
 - `GET /courses` - Get course progress
 - `PUT /courses/:id` - Update course progress
 - `GET /activity` - Get activity data

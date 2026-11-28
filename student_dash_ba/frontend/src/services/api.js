@@ -1,4 +1,6 @@
 const API_BASE_URL = 'http://localhost:5000/api';
+const TEACHER_API_BASE_URL = import.meta.env.VITE_TEACHER_API_URL || 'http://localhost:5001/api';
+const AI_SERVICE_URL = import.meta.env.VITE_AI_SERVICE_URL || 'http://localhost:8000';
 
 class ApiService {
   constructor() {
@@ -236,8 +238,9 @@ class ApiService {
   }
 
   // Progress endpoints
-  async getProgress() {
-    const response = await fetch(`${this.baseURL}/progress`, {
+  async getProgress({ classId = 'all', timeframe = 'all' } = {}) {
+    const query = new URLSearchParams({ classId, timeframe });
+    const response = await fetch(`${this.baseURL}/progress?${query}`, {
       headers: this.getAuthHeaders(),
     });
     return this.handleResponse(response);
@@ -350,6 +353,112 @@ class ApiService {
   }
 
   // Doubts endpoints
+  async requestStudentDoubtAdapter(path, options = {}) {
+    const response = await fetch(`${TEACHER_API_BASE_URL}${path}`, {
+      ...options,
+      headers: {
+        ...(options.headers || {}),
+        'Cache-Control': 'no-cache',
+      },
+    });
+    return this.handleResponse(response, path);
+  }
+
+  async getStudentDoubts(email) {
+    return this.requestStudentDoubtAdapter(`/student-doubts/${encodeURIComponent(email)}?_t=${Date.now()}`);
+  }
+
+  async getStudentDoubt(email, doubtId) {
+    return this.requestStudentDoubtAdapter(
+      `/student-doubts/${encodeURIComponent(email)}/${encodeURIComponent(doubtId)}?_t=${Date.now()}`
+    );
+  }
+
+  async createStudentDoubt(doubtData) {
+    return this.requestStudentDoubtAdapter('/student-doubts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(doubtData),
+    });
+  }
+
+  async replyToStudentDoubt(email, doubtId, message) {
+    return this.requestStudentDoubtAdapter(
+      `/student-doubts/${encodeURIComponent(email)}/${encodeURIComponent(doubtId)}/reply`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message }),
+      }
+    );
+  }
+
+  async resolveStudentDoubt(email, doubtId) {
+    return this.requestStudentDoubtAdapter(
+      `/student-doubts/${encodeURIComponent(email)}/${encodeURIComponent(doubtId)}/resolve`,
+      { method: 'PUT' }
+    );
+  }
+
+  async updateStudentDoubtStatus(email, doubtId, status) {
+    return this.requestStudentDoubtAdapter(
+      `/student-doubts/${encodeURIComponent(email)}/${encodeURIComponent(doubtId)}/status`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status }),
+      }
+    );
+  }
+
+  async deleteStudentDoubt(email, doubtId) {
+    return this.requestStudentDoubtAdapter(
+      `/student-doubts/${encodeURIComponent(email)}/${encodeURIComponent(doubtId)}`,
+      { method: 'DELETE' }
+    );
+  }
+
+  async askDoubtTutor({ question, subject, topic, classId, studentEmail }) {
+    const response = await fetch(`${AI_SERVICE_URL}/ask-doubt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        question,
+        subject,
+        chapter: topic || 'General',
+        topic: topic || 'General',
+        student_id: studentEmail || 'student_123',
+        class_id: classId,
+      }),
+    });
+    let data = {};
+    try {
+      data = await response.json();
+    } catch {
+      // Preserve the HTTP status when the AI service does not return JSON.
+    }
+    if (!response.ok) {
+      throw new Error(data.detail || data.message || 'AI Tutor could not answer right now.');
+    }
+    if (typeof data.answer !== 'string' || !data.answer.trim()) {
+      throw new Error('AI Tutor returned an empty answer.');
+    }
+    return data.answer.trim();
+  }
+
+  getStudentDoubtAttachmentUrl(file) {
+    const value = file?.url || file?.path;
+    if (!value) return '';
+    if (/^https?:\/\//i.test(value)) return value;
+    const origin = TEACHER_API_BASE_URL.replace(/\/api\/?$/, '');
+    const normalized = String(value).replace(/\\/g, '/');
+    const uploadsIndex = normalized.toLowerCase().lastIndexOf('uploads/');
+    const relativePath = uploadsIndex >= 0
+      ? normalized.slice(uploadsIndex)
+      : normalized.replace(/^\/+/, '');
+    return `${origin}/${relativePath}`;
+  }
+
   async getDoubts(params = {}) {
     const queryString = new URLSearchParams(params).toString();
     const url = queryString ? `${this.baseURL}/doubts?${queryString}` : `${this.baseURL}/doubts`;
@@ -493,7 +602,17 @@ class ApiService {
   }
 
   async uploadAssessmentFile(assessmentId, fileData) {
-    return this.post(`/assessments/${assessmentId}/upload`, fileData);
+    const endpoint = `/assessments/${assessmentId}/upload`;
+    const headers = this.getAuthHeaders();
+    delete headers['Content-Type'];
+    const formData = new FormData();
+    formData.append('file', fileData);
+    const response = await fetch(`${this.baseURL}${endpoint}`, {
+      method: 'POST',
+      headers,
+      body: formData,
+    });
+    return this.handleResponse(response, endpoint);
   }
 
   async deleteAssessmentFile(assessmentId, fileId) {
@@ -510,64 +629,9 @@ class ApiService {
     return this.get(`/content/${contentId}`);
   }
 
-  // ── Teacher-Backend Assignment methods (port 5001) ──
-  // These call the TEACHER backend directly for Q&A assignment flow.
+  // Teacher notes remain a legacy cross-service endpoint.
   get teacherBaseURL() {
     return 'http://localhost:5001/api';
-  }
-
-  async getStudentAssignmentsFromTeacher(email) {
-    const encoded = encodeURIComponent(email);
-    const ts = Date.now(); // cache buster
-    const response = await fetch(`${this.teacherBaseURL}/assignments/student/${encoded}?_t=${ts}`, {
-      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' }
-    });
-    if (!response.ok) {
-      const err = await response.json().catch(() => ({}));
-      throw new Error(err.message || 'Failed to fetch assignments from teacher backend');
-    }
-    return response.json();
-  }
-
-  async getStudentAssignmentFromTeacher(email, assignmentId) {
-    const encoded = encodeURIComponent(email);
-    const ts = Date.now(); // cache buster
-    const response = await fetch(`${this.teacherBaseURL}/assignments/student/${encoded}/${assignmentId}?_t=${ts}`, {
-      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' }
-    });
-    if (!response.ok) {
-      const err = await response.json().catch(() => ({}));
-      throw new Error(err.message || 'Failed to fetch assignment from teacher backend');
-    }
-    return response.json();
-  }
-
-  async uploadSubmissionPdf(file) {
-    const formData = new FormData();
-    formData.append('file', file);
-    const response = await fetch(`${this.teacherBaseURL}/assignments/student/upload`, {
-      method: 'POST',
-      body: formData
-    });
-    if (!response.ok) {
-      const err = await response.json().catch(() => ({}));
-      throw new Error(err.message || 'Failed to upload PDF');
-    }
-    return response.json();
-  }
-
-  async submitQAAssignment(assignmentId, data) {
-    // data: { studentEmail, studentName, answers?, attachments?, status? }
-    const response = await fetch(`${this.teacherBaseURL}/assignments/student/submit/${assignmentId}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data)
-    });
-    if (!response.ok) {
-      const err = await response.json().catch(() => ({}));
-      throw new Error(err.message || 'Failed to submit assignment');
-    }
-    return response.json();
   }
 
   // Fetch Teacher Notes for a specific class

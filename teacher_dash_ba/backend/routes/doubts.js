@@ -7,6 +7,7 @@ const {
   deleteDoubt,
   respondToDoubt,
   resolveDoubt,
+  updateDoubtStatus,
   getDoubtStats,
   generateAISuggestion
 } = require('../controllers/doubts');
@@ -25,6 +26,7 @@ router.route('/:id')
 
 router.post('/:id/respond', respondToDoubt);
 router.put('/:id/resolve', resolveDoubt);
+router.patch('/:id/status', updateDoubtStatus);
 router.get('/stats/overview', getDoubtStats);
 router.post('/:id/ai-suggestion', generateAISuggestion);
 

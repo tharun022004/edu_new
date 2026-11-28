@@ -162,6 +162,11 @@ Get single class details
 - **Auth**: Required
 - **Response**: Class with populated students, assignments, doubts, content
 
+#### GET `/api/classes/:id/reports`
+Get per-student class report metrics computed from assignments, quiz submissions, doubts, and attendance records.
+- **Auth**: Required; the class must belong to the authenticated teacher
+- **Response**: Class details and enrolled students with average score, assignment completion, doubts asked, and attendance (`null` when no records exist)
+
 #### POST `/api/classes`
 Create a new class
 ```json
@@ -221,28 +226,46 @@ Join class by code (called from student backend)
 
 ### Assignments
 
-#### GET `/api/assignments`
-Get all assignments for teacher
+Teacher assignment routes require a teacher bearer token. Assignments are class-scoped and use `classId`, `teacherId`, `totalPoints`, and one of `draft`, `published`, or `closed` as their canonical fields. Legacy `class` and `totalMarks` request fields remain accepted during the transition.
+
+#### GET `/api/assignments?classId=:classId&status=:status`
+List the teacher's assignments. Each item includes roster counters in `rosterStats`; draft student work is never included.
 
 #### GET `/api/assignments/:id`
-Get single assignment with submissions
+Get assignment instructions, attachments, class details, and roster counters.
 
 #### POST `/api/assignments`
-Create assignment
+Create a class assignment. `classId`, title, description, due date, and total points are required.
 ```json
 {
   "title": "Math Homework",
   "description": "Complete problems 1-10",
-  "type": "Assignment",
-  "assignmentType": "text",
-  "class": "classId",
-  "dueDate": "2024-12-31",
-  "totalMarks": 100
+  "classId": "classId",
+  "dueDate": "2026-12-31T23:59:00.000Z",
+  "totalPoints": 100,
+  "status": "draft"
 }
 ```
 
-#### PUT `/api/assignments/:id`
-Update assignment
+#### PUT `/api/assignments/:id/publish`
+Publish an assignment; pass `{ "status": "closed" }` to close it.
+
+#### GET `/api/assignments/:id/submissions`
+Return roster rows. Only `submitted` and `graded` records include student work; other rows are `assigned` or `missing`.
+
+#### PUT `/api/assignments/:id/submissions/:submissionId/grade`
+Return a grade with `score` from 0 through `totalPoints` and optional feedback.
+
+#### Student assignment adapter routes
+These routes require the student's bearer JWT. Configure `STUDENT_JWT_SECRET` on the teacher backend to match the student backend's `JWT_SECRET` when the two services do not share the same JWT secret.
+
+- `GET /api/assignments/student/:studentEmail` — published assignments for the authenticated student's enrolled classes, plus `stats`.
+- `GET /api/assignments/student/:studentEmail/:assignmentId` — assignment detail and only the authenticated student's own submission.
+- `POST /api/assignments/student/submit/:assignmentId` — save `draft` work or `submitted` final work.
+- `POST /api/assignments/student/upload/:assignmentId?studentEmail=:email` — upload a file as multipart field `file`.
+- `DELETE /api/assignments/student/:assignmentId/files/:fileId` — remove an uploaded file before the deadline.
+
+Submission writes and file changes are rejected with HTTP 403 after the due date. The exact message is `Deadline has passed. Submissions and changes are locked.`
 
 #### DELETE `/api/assignments/:id`
 Delete assignment
@@ -356,6 +379,7 @@ These codes are valid for 30 days and can be used by students to join classes.
 | `PORT` | Server port | 5001 |
 | `MONGODB_URI` | MongoDB connection | `mongodb://localhost:27017/teacher_dashboard` |
 | `JWT_SECRET` | JWT signing secret | Required |
+| `STUDENT_JWT_SECRET` | Student token verification secret for assignment proxy routes; defaults to `JWT_SECRET` | Student backend `JWT_SECRET` |
 | `JWT_EXPIRE` | Token expiration | 7d |
 | `FRONTEND_URL` | Frontend origin | `http://localhost:3000` |
 | `STUDENT_API_URL` | Student backend URL | `http://localhost:5000` |

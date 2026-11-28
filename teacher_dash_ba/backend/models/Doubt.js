@@ -17,6 +17,11 @@ const doubtSchema = new mongoose.Schema({
     required: [true, 'Please add a subject'],
     trim: true
   },
+  topic: {
+    type: String,
+    trim: true,
+    maxlength: [120, 'Topic cannot be more than 120 characters']
+  },
   student: {
     name: {
       type: String,
@@ -36,7 +41,7 @@ const doubtSchema = new mongoose.Schema({
   },
   status: {
     type: String,
-    enum: ['pending', 'answered', 'resolved', 'closed'],
+    enum: ['pending', 'escalated', 'answered', 'resolved', 'closed'],
     default: 'pending'
   },
   priority: {
@@ -114,7 +119,12 @@ const doubtSchema = new mongoose.Schema({
 
 // Update status when response is added
 doubtSchema.pre('save', function(next) {
-  if (this.responses && this.responses.length > 0 && this.status === 'pending') {
+  const latestResponse = this.responses?.[this.responses.length - 1];
+  if (
+    this.isModified('responses') &&
+    this.status === 'pending' &&
+    ['ai', 'teacher'].includes(latestResponse?.authorType)
+  ) {
     this.status = 'answered';
   }
   next();

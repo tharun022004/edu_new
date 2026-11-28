@@ -60,6 +60,12 @@ exports.validateClass = [
 
 // Assignment validation rules
 exports.validateAssignment = [
+  body().custom((value, { req }) => {
+    if (!req.body.classId && !req.body.class) {
+      throw new Error('Please select a class');
+    }
+    return true;
+  }),
   body('title')
     .trim()
     .isLength({ min: 2, max: 200 })
@@ -68,15 +74,40 @@ exports.validateAssignment = [
     .trim()
     .isLength({ min: 10, max: 1000 })
     .withMessage('Description must be between 10 and 1000 characters'),
+  body('topic')
+    .optional({ checkFalsy: true })
+    .isString()
+    .withMessage('Topic must be text')
+    .isLength({ max: 120 })
+    .withMessage('Topic cannot be more than 120 characters'),
+  body('instructions')
+    .optional({ checkFalsy: true })
+    .isString()
+    .withMessage('Instructions must be text')
+    .isLength({ max: 2000 })
+    .withMessage('Instructions cannot be more than 2000 characters'),
   body('dueDate')
     .isISO8601()
     .withMessage('Please provide a valid due date'),
-  body('totalMarks')
-    .isInt({ min: 1, max: 1000 })
-    .withMessage('Total marks must be between 1 and 1000'),
+  body().custom((value, { req }) => {
+    const points = req.body.totalPoints !== undefined ? req.body.totalPoints : req.body.totalMarks;
+    if (!Number.isFinite(Number(points)) || Number(points) < 0 || Number(points) > 1000) {
+      throw new Error('Total points must be between 0 and 1000');
+    }
+    return true;
+  }),
+  body('attachments')
+    .optional()
+    .isArray()
+    .withMessage('Attachments must be a list of uploaded files'),
   body('type')
+    .optional()
     .isIn(['Assignment', 'Quiz', 'Homework', 'Project', 'Exam'])
-    .withMessage('Invalid assignment type')
+    .withMessage('Invalid assignment type'),
+  body('status')
+    .optional()
+    .isIn(['draft', 'published', 'closed', 'active'])
+    .withMessage('Invalid assignment status')
 ];
 
 // Doubt validation rules

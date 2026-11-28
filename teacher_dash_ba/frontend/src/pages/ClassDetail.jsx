@@ -20,7 +20,7 @@ import {
 import ClassOverview from '../components/ClassOverview';
 import ClassAssignments from '../components/ClassAssignments';
 import ClassContent from '../components/ClassContent';
-import ClassDoubts from '../components/ClassDoubts';
+import TeacherDoubtWorkspace from '../components/TeacherDoubtWorkspace';
 import ClassReports from '../components/ClassReports';
 import ClassAITools from '../components/ClassAITools';
 import apiService from '../services/api';
@@ -323,7 +323,7 @@ const ClassDetail = () => {
             <Route path="/" element={<ClassOverview classId={classId} classData={currentClass} students={currentClass.students || []} />} />
             <Route path="/assignments" element={<ClassAssignments classId={classId} />} />
             <Route path="/content" element={<ClassContent classId={classId} classData={currentClass} />} />
-            <Route path="/doubts" element={<ClassDoubts classId={classId} />} />
+            <Route path="/doubts" element={<TeacherDoubtWorkspace classId={classId} showClassFilter={false} embedded />} />
             <Route path="/ai-tools" element={<ClassAITools classId={classId} classData={currentClass} />} />
             <Route path="/reports" element={<ClassReports classId={classId} />} />
           </Routes>

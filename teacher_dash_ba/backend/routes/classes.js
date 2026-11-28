@@ -13,6 +13,7 @@ const {
   getClassCode,
   joinClassByCode
 } = require('../controllers/classes');
+const { getClassReports } = require('../controllers/classReports');
 const { validateClass, validate } = require('../middleware/validation');
 const { protect } = require('../middleware/auth');
 
@@ -21,6 +22,8 @@ const router = express.Router();
 router.route('/')
   .get(getClasses)
   .post(validateClass, validate, createClass);
+
+router.get('/:id/reports', getClassReports);
 
 router.route('/:id')
   .get(getClass)

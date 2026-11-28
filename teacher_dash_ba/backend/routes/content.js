@@ -46,7 +46,7 @@ const upload = multer({
   },
   fileFilter: function (req, file, cb) {
     // Allow specific file types
-    const allowedTypes = /jpeg|jpg|png|gif|pdf|doc|docx|ppt|pptx|mp4|mp3|wav/;
+    const allowedTypes = /jpeg|jpg|png|gif|webp|pdf|doc|docx|ppt|pptx|mp4|mp3|wav/;
     const extname = allowedTypes.test(path.extname(file.originalname).toLowerCase());
     const mimetype = allowedTypes.test(file.mimetype);
 

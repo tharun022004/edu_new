@@ -1,6 +1,54 @@
 const mongoose = require('mongoose');
 
+const attachmentSchema = new mongoose.Schema({
+  filename: String,
+  originalName: String,
+  mimetype: String,
+  size: Number,
+  path: String,
+  uploadedAt: { type: Date, default: Date.now }
+}, { _id: true });
+
+const submissionSchema = new mongoose.Schema({
+  student: {
+    type: mongoose.Schema.ObjectId,
+    ref: 'Student',
+    required: true
+  },
+  studentEmail: { type: String, lowercase: true, trim: true },
+  studentName: String,
+  submittedAt: Date,
+  status: {
+    type: String,
+    enum: ['draft', 'submitted', 'graded'],
+    default: 'draft'
+  },
+  content: { type: String, default: '' },
+  answers: [{
+    questionIndex: { type: Number, required: true },
+    answer: { type: String, default: '' }
+  }],
+  attachments: [attachmentSchema],
+  score: { type: Number, min: 0 },
+  feedback: String,
+  isLate: { type: Boolean, default: false },
+  gradedAt: Date,
+  gradedBy: { type: mongoose.Schema.ObjectId, ref: 'User' }
+}, { timestamps: true });
+
 const assignmentSchema = new mongoose.Schema({
+  classId: {
+    type: mongoose.Schema.ObjectId,
+    ref: 'Class',
+    required: true,
+    index: true
+  },
+  teacherId: {
+    type: mongoose.Schema.ObjectId,
+    ref: 'User',
+    required: true,
+    index: true
+  },
   title: {
     type: String,
     required: [true, 'Please add an assignment title'],
@@ -12,6 +60,28 @@ const assignmentSchema = new mongoose.Schema({
     required: [true, 'Please add a description'],
     maxlength: [1000, 'Description cannot be more than 1000 characters']
   },
+  topic: { type: String, trim: true, maxlength: 120 },
+  dueDate: {
+    type: Date,
+    required: [true, 'Please add a due date']
+  },
+  totalPoints: {
+    type: Number,
+    required: [true, 'Please add total points'],
+    min: [0, 'Total points cannot be negative']
+  },
+  status: {
+    type: String,
+    enum: ['draft', 'published', 'closed'],
+    default: 'draft',
+    index: true
+  },
+  attachments: [attachmentSchema],
+
+  // Kept during the data transition so older documents and clients remain readable.
+  class: { type: mongoose.Schema.ObjectId, ref: 'Class' },
+  teacher: { type: mongoose.Schema.ObjectId, ref: 'User' },
+  totalMarks: Number,
   type: {
     type: String,
     enum: ['Assignment', 'Quiz', 'Homework', 'Project', 'Exam'],
@@ -22,46 +92,9 @@ const assignmentSchema = new mongoose.Schema({
     enum: ['text', 'upload', 'quiz', 'qa'],
     default: 'text'
   },
-  class: {
-    type: mongoose.Schema.ObjectId,
-    ref: 'Class',
-    required: true
-  },
-  teacher: {
-    type: mongoose.Schema.ObjectId,
-    ref: 'User',
-    required: true
-  },
-  dueDate: {
-    type: Date,
-    required: [true, 'Please add a due date']
-  },
-  totalMarks: {
-    type: Number,
-    required: [true, 'Please add total marks'],
-    min: [1, 'Total marks must be at least 1']
-  },
-  status: {
-    type: String,
-    enum: ['draft', 'active', 'completed', 'archived'],
-    default: 'draft'
-  },
-  instructions: {
-    type: String,
-    maxlength: [2000, 'Instructions cannot be more than 2000 characters']
-  },
-  attachments: [{
-    filename: String,
-    originalName: String,
-    mimetype: String,
-    size: Number,
-    path: String
-  }],
+  instructions: { type: String, maxlength: 2000 },
   questions: [{
-    question: {
-      type: String,
-      required: true
-    },
+    question: { type: String, required: true },
     type: {
       type: String,
       enum: ['multiple-choice', 'true-false', 'short-answer', 'essay'],
@@ -69,62 +102,14 @@ const assignmentSchema = new mongoose.Schema({
     },
     options: [String],
     correctAnswer: String,
-    points: {
-      type: Number,
-      default: 1
-    }
+    points: { type: Number, default: 1, min: 0 }
   }],
-  submissions: [{
-    student: {
-      type: mongoose.Schema.ObjectId,
-      ref: 'User'
-    },
-    submittedAt: {
-      type: Date,
-      default: Date.now
-    },
-    status: {
-      type: String,
-      enum: ['draft', 'submitted', 'graded'],
-      default: 'submitted'
-    },
-    content: String,
-    // For Q&A assignments: array of { questionIndex, answer }
-    answers: [{
-      questionIndex: { type: Number, required: true },
-      answer: { type: String, default: '' }
-    }],
-    attachments: [{
-      filename: String,
-      originalName: String,
-      path: String
-    }],
-    score: Number,
-    feedback: String,
-    isLate: {
-      type: Boolean,
-      default: false
-    },
-    gradedAt: Date,
-    gradedBy: {
-      type: mongoose.Schema.ObjectId,
-      ref: 'User'
-    }
-  }],
+  submissions: [submissionSchema],
   settings: {
-    allowLateSubmissions: {
-      type: Boolean,
-      default: true
-    },
-    showScoreImmediately: {
-      type: Boolean,
-      default: false
-    },
-    randomizeQuestions: {
-      type: Boolean,
-      default: false
-    },
-    timeLimit: Number // in minutes
+    allowLateSubmissions: { type: Boolean, default: false },
+    showScoreImmediately: { type: Boolean, default: false },
+    randomizeQuestions: { type: Boolean, default: false },
+    timeLimit: Number
   },
   stats: {
     totalSubmissions: { type: Number, default: 0 },
@@ -133,23 +118,32 @@ const assignmentSchema = new mongoose.Schema({
     lowestScore: { type: Number, default: 0 }
   }
 }, {
-  timestamps: true
+  timestamps: true,
+  toJSON: { virtuals: true },
+  toObject: { virtuals: true }
 });
 
-// Calculate stats before saving
-assignmentSchema.pre('save', function(next) {
-  if (this.submissions && this.submissions.length > 0) {
-    const gradedSubmissions = this.submissions.filter(sub => sub.score !== undefined);
-    
-    if (gradedSubmissions.length > 0) {
-      const scores = gradedSubmissions.map(sub => sub.score);
-      this.stats.totalSubmissions = this.submissions.length;
-      this.stats.averageScore = scores.reduce((a, b) => a + b, 0) / scores.length;
-      this.stats.highestScore = Math.max(...scores);
-      this.stats.lowestScore = Math.min(...scores);
-    }
-  }
+assignmentSchema.pre('init', function(data) {
+  data.classId = data.classId || data.class;
+  data.teacherId = data.teacherId || data.teacher;
+  data.totalPoints = data.totalPoints !== undefined ? data.totalPoints : data.totalMarks;
+  if (data.status === 'active') data.status = 'published';
+  if (data.status === 'completed' || data.status === 'archived') data.status = 'closed';
+});
+
+assignmentSchema.pre('validate', function(next) {
+  this.classId = this.classId || this.class;
+  this.teacherId = this.teacherId || this.teacher;
+  this.totalPoints = this.totalPoints !== undefined ? this.totalPoints : this.totalMarks;
+  this.class = this.classId;
+  this.teacher = this.teacherId;
+  this.totalMarks = this.totalPoints;
+  if (this.status === 'active') this.status = 'published';
+  if (this.status === 'completed' || this.status === 'archived') this.status = 'closed';
   next();
 });
+
+assignmentSchema.index({ teacherId: 1, classId: 1, status: 1, dueDate: 1 });
+assignmentSchema.index({ 'submissions.student': 1 });
 
 module.exports = mongoose.model('Assignment', assignmentSchema);

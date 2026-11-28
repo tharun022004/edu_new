@@ -76,13 +76,23 @@ class ApiService {
         error: error
       });
       
-      // Provide more detailed error messages
+      const validationErrors = Array.isArray(error.errors)
+        ? error.errors.map(item => {
+          if (typeof item === 'string') return { msg: item };
+          const field = item.path || item.param;
+          return {
+            ...item,
+            field,
+            msg: item.msg || item.message || JSON.stringify(item)
+          };
+        })
+        : [];
       let errorMessage = error.message || 'Something went wrong';
-      if (error.errors && Array.isArray(error.errors)) {
-        // express-validator or similar: errors is array of objects
-        errorMessage = error.errors
-          .map(e => (typeof e === 'string' ? e : e.msg || e.message || JSON.stringify(e)))
-          .join(', ');
+      if (validationErrors.length) {
+        const details = validationErrors
+          .map(item => item.field ? `${item.field}: ${item.msg}` : item.msg)
+          .join('; ');
+        errorMessage = error.message ? `${error.message}: ${details}` : details;
       } else if (error.error) {
         errorMessage = error.error;
       }
@@ -90,7 +100,7 @@ class ApiService {
       // Create error object with more details
       const apiError = new Error(errorMessage);
       apiError.status = response.status;
-      apiError.errors = error.errors;
+      apiError.errors = validationErrors;
       apiError.hint = error.hint;
       apiError.data = error.data;
       apiError.retryable = error.retryable;
@@ -290,6 +300,14 @@ class ApiService {
     return this.handleResponse(response);
   }
 
+  async getClassReports(classId) {
+    const response = await fetch(`${this.baseURL}/classes/${classId}/reports`, {
+      cache: 'no-store',
+      headers: this.getAuthHeaders(),
+    });
+    return this.handleResponse(response);
+  }
+
   async addStudentToClass(classId, studentData) {
     const response = await fetch(`${this.baseURL}/classes/${classId}/students`, {
       method: 'POST',
@@ -388,6 +406,44 @@ class ApiService {
       headers: this.getAuthHeaders(),
     });
     return this.handleResponse(response);
+  }
+
+  async updateDoubtStatus(doubtId, status) {
+    const response = await fetch(`${this.baseURL}/doubts/${doubtId}/status`, {
+      method: 'PATCH',
+      headers: this.getAuthHeaders(),
+      body: JSON.stringify({ status }),
+    });
+    return this.handleResponse(response);
+  }
+
+  async deleteDoubt(doubtId) {
+    const response = await fetch(`${this.baseURL}/doubts/${doubtId}`, {
+      method: 'DELETE',
+      headers: this.getAuthHeaders(),
+    });
+    return this.handleResponse(response);
+  }
+
+  async getDoubtAISuggestion(doubtId) {
+    const response = await fetch(`${this.baseURL}/doubts/${doubtId}/ai-suggestion`, {
+      method: 'POST',
+      headers: this.getAuthHeaders(),
+    });
+    return this.handleResponse(response);
+  }
+
+  getDoubtAttachmentUrl(file) {
+    const value = file?.url || file?.path;
+    if (!value) return '';
+    if (/^https?:\/\//i.test(value)) return value;
+    const origin = this.baseURL.replace(/\/api\/?$/, '');
+    const normalized = String(value).replace(/\\/g, '/');
+    const uploadsIndex = normalized.toLowerCase().lastIndexOf('uploads/');
+    const relativePath = uploadsIndex >= 0
+      ? normalized.slice(uploadsIndex)
+      : normalized.replace(/^\/+/, '');
+    return `${origin}/${relativePath}`;
   }
 
   // Content endpoints

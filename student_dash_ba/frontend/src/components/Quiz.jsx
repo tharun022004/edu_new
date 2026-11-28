@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useState, useEffect, useRef } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import LiveQuiz from './LiveQuiz';
 import apiService from '../services/api';
 import {
@@ -53,6 +53,8 @@ const toText = (value) => {
 
 const Quiz = () => {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const [progressContextApplied, setProgressContextApplied] = useState(false);
   const [mainTab, setMainTab] = useState('live'); // 'live' | 'practice'
   const [currentView, setCurrentView] = useState('home'); // home, topic-select, random, multiplayer, quiz, results
   const [showHistory, setShowHistory] = useState(false);
@@ -70,6 +72,9 @@ const Quiz = () => {
   const [streak, setStreak] = useState(7);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [quizData, setQuizData] = useState(null);
+  const [backendQuizId, setBackendQuizId] = useState(null);
+  const [answerIndexes, setAnswerIndexes] = useState([]);
+  const quizStartedAt = useRef(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isRandomMatching, setIsRandomMatching] = useState(false);
   const [gameCode, setGameCode] = useState('');
@@ -307,6 +312,19 @@ const Quiz = () => {
   }, []);
 
   useEffect(() => {
+    if (progressContextApplied || searchParams.get('mode') !== 'practice') return;
+    const subject = searchParams.get('subject')?.trim().toLowerCase() || '';
+    const topic = searchParams.get('topic')?.trim() || '';
+    if (!subject && !topic) return;
+
+    setMainTab('practice');
+    setCurrentView('topic-select');
+    if (subject) setSelectedSubject(subject);
+    if (topic) setSelectedChapter(topic.toLowerCase().replace(/\s+/g, '-'));
+    setProgressContextApplied(true);
+  }, [progressContextApplied, searchParams]);
+
+  useEffect(() => {
     const fetchAIKnowledge = async () => {
       try {
         setLoadingAIKnowledge(true);
@@ -380,6 +398,9 @@ const Quiz = () => {
           })
         };
         setQuizData(transformedQuiz);
+        setBackendQuizId(null);
+        setAnswerIndexes([]);
+        quizStartedAt.current = Date.now();
         setCurrentQuestion(0);
         setScore(0);
         setTimeLeft(30);
@@ -459,6 +480,10 @@ const Quiz = () => {
         console.log('📡 Using sample quiz as fallback');
         setQuizData(sampleQuiz);
       }
+
+      setBackendQuizId(selectedQuiz?._id || null);
+      setAnswerIndexes([]);
+      quizStartedAt.current = Date.now();
       
       setCurrentQuestion(0);
       setScore(0);
@@ -484,6 +509,12 @@ const Quiz = () => {
 
   const handleSubmitAnswer = () => {
     if (selectedAnswer === null) return;
+
+    setAnswerIndexes(current => {
+      const next = [...current];
+      next[currentQuestion] = selectedAnswer;
+      return next;
+    });
     
     setIsAnswerSubmitted(true);
     setShowExplanation(true);
@@ -504,6 +535,21 @@ const Quiz = () => {
       handleNextQuestion();
     }, 3000);
   };
+
+  const saveCompletedQuiz = async answers => {
+    if (!backendQuizId) return;
+    try {
+      const elapsedSeconds = quizStartedAt.current
+        ? Math.max(0, Math.round((Date.now() - quizStartedAt.current) / 1000))
+        : 0;
+      const response = await apiService.submitQuizAttempt(backendQuizId, answers, elapsedSeconds);
+      if (!response.success) throw new Error(response.message || 'The server did not save this quiz.');
+    } catch (error) {
+      console.error('Could not save completed quiz attempt:', error);
+      toast.error(`Quiz completed, but progress could not be saved: ${error.message}`);
+    }
+  };
+
   const handleNextQuestion = () => {
     if (currentQuestion + 1 < quizData.questions.length) {
       setCurrentQuestion(currentQuestion + 1);
@@ -513,6 +559,13 @@ const Quiz = () => {
       setQuestionXP(0);
       setTimeLeft(30);
     } else {
+      const completedAnswerIndexes = [...answerIndexes];
+      if (selectedAnswer !== null) completedAnswerIndexes[currentQuestion] = selectedAnswer;
+      const answerValues = quizData.questions.map((question, index) => {
+        const answerIndex = completedAnswerIndexes[index];
+        return answerIndex === undefined ? '' : question.options[answerIndex];
+      });
+      void saveCompletedQuiz(answerValues);
       setCurrentView('results');
       setShowResult(true);
       

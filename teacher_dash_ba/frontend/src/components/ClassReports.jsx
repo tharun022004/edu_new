@@ -32,10 +32,10 @@ const ClassReports = ({ classId }) => {
   const [selectedStudent, setSelectedStudent] = useState(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [students, setStudents] = useState([]);
-  const [assignments, setAssignments] = useState([]);
-  const [doubts, setDoubts] = useState([]);
+  const [classData, setClassData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [actionNotice, setActionNotice] = useState('');
   const [showMessageModal, setShowMessageModal] = useState(false);
   const [showAddNoteModal, setShowAddNoteModal] = useState(false);
   const [messageText, setMessageText] = useState('');
@@ -53,21 +53,16 @@ const ClassReports = ({ classId }) => {
       setLoading(true);
       setError(null);
       
-      // Fetch students, assignments, and doubts in parallel
-      const [studentsRes, assignmentsRes, doubtsRes] = await Promise.all([
-        apiService.getClassStudents(classId),
-        apiService.getAssignments(`?class=${classId}&status=active`),
-        apiService.getDoubts(`?class=${classId}`)
-      ]);
-
-      setStudents(studentsRes.data || []);
-      setAssignments(assignmentsRes.data || []);
-      setDoubts(doubtsRes.data || []);
-      
-      // Set first student as selected by default
-      if (studentsRes.data && studentsRes.data.length > 0 && !selectedStudent) {
-        setSelectedStudent(studentsRes.data[0]._id);
-      }
+      const response = await apiService.getClassReports(classId);
+      const reportData = response.data || {};
+      const reportStudents = reportData.students || [];
+      setClassData(reportData.class || null);
+      setStudents(reportStudents);
+      setSelectedStudent(current =>
+        reportStudents.some(student => student._id === current)
+          ? current
+          : reportStudents[0]?._id || null
+      );
     } catch (err) {
       console.error('Error fetching report data:', err);
       setError(err.message || 'Failed to load report data');
@@ -76,51 +71,8 @@ const ClassReports = ({ classId }) => {
     }
   };
 
-  // Calculate student performance metrics
   const calculateStudentMetrics = (studentId) => {
-    const studentAssignments = assignments.filter(a => 
-      a.submissions?.some(s => String(s.student?._id || s.student) === String(studentId))
-    );
-    
-    const completedAssignments = studentAssignments.filter(a => 
-      a.submissions?.some(s => String(s.student?._id || s.student) === String(studentId) && s.status === 'submitted')
-    );
-    
-    const studentDoubts = doubts.filter(d => 
-      d.student?.email && students.find(s => s._id === studentId)?.email === d.student.email
-    );
-    
-    const scores = studentAssignments
-      .map(a => {
-        const submission = a.submissions?.find(s => String(s.student?._id || s.student) === String(studentId));
-        return submission?.score;
-      })
-      .filter(s => s !== undefined && s !== null);
-    
-    const avgScore = scores.length > 0 
-      ? Math.round(scores.reduce((sum, s) => sum + s, 0) / scores.length)
-      : 0;
-    
-    const recentScores = scores.slice(-5);
-    const trend = recentScores.length >= 2
-      ? recentScores[recentScores.length - 1] > recentScores[0] ? 'up' 
-      : recentScores[recentScores.length - 1] < recentScores[0] ? 'down' : 'stable'
-      : 'stable';
-    
-    const trendValue = recentScores.length >= 2
-      ? Math.round(recentScores[recentScores.length - 1] - recentScores[0])
-      : 0;
-
-    return {
-      totalAssignments: assignments.length,
-      completedAssignments: completedAssignments.length,
-      avgScore,
-      trend,
-      trendValue,
-      doubtsAsked: studentDoubts.length,
-      recentScores: scores.slice(-5),
-      attendance: 95 // This would come from attendance data if available
-    };
+    return students.find(student => student._id === studentId)?.metrics || null;
   };
 
   const handleSendMessage = () => {
@@ -141,15 +93,72 @@ const ClassReports = ({ classId }) => {
   };
 
   const handleDownloadReport = () => {
-    alert(`Downloading full report for ${selectedStudentData?.name}...`);
+    if (!selectedStudentData || !studentMetrics) return;
+    const report = {
+      class: classData,
+      student: {
+        id: selectedStudentData._id,
+        name: selectedStudentData.name,
+        email: selectedStudentData.email
+      },
+      metrics: {
+        averageScore: studentMetrics.avgScore,
+        gradedItems: studentMetrics.gradedItems,
+        doubtsAsked: studentMetrics.doubtsAsked,
+        assignments: {
+          completed: studentMetrics.completedAssignments,
+          total: studentMetrics.totalAssignments
+        },
+        attendance: {
+          percentage: studentMetrics.attendance,
+          recordedSessions: studentMetrics.attendanceSessions
+        },
+        completedQuizzes: studentMetrics.completedQuizzes
+      },
+      generatedAt: new Date().toISOString()
+    };
+    const file = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(file);
+    const link = document.createElement('a');
+    const safeName = (selectedStudentData.name || 'student').replace(/[^a-z0-9]+/gi, '-').toLowerCase();
+    link.href = url;
+    link.download = `${safeName}-class-report.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    setActionNotice(`Report downloaded for ${selectedStudentData.name || 'student'}.`);
   };
 
-  const handleShareWithParent = () => {
-    alert(`Sharing report with ${selectedStudentData?.name}'s parents...`);
-  };
+  const handleShareWithParent = async () => {
+    if (!selectedStudentData || !studentMetrics) return;
+    const attendanceLabel = studentMetrics.attendance === null ? 'N/A' : `${studentMetrics.attendance}%`;
+    const scoreLabel = studentMetrics.avgScore === null ? 'No graded work yet' : `${studentMetrics.avgScore}%`;
+    const summary = [
+      `Class report for ${selectedStudentData.name}`,
+      `Class: ${classData?.name || 'Class'}`,
+      `Average score: ${scoreLabel}`,
+      `Assignments: ${studentMetrics.completedAssignments}/${studentMetrics.totalAssignments}`,
+      `Doubts asked: ${studentMetrics.doubtsAsked}`,
+      `Attendance: ${attendanceLabel}`
+    ].join('\n');
 
-  const handleGeneratePlan = () => {
-    alert(`Generating AI-powered learning plan for ${selectedStudentData?.name}...`);
+    try {
+      if (navigator.share) {
+        await navigator.share({ title: `${selectedStudentData.name} — class report`, text: summary });
+        setActionNotice('Report shared.');
+      } else if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(summary);
+        setActionNotice('Report summary copied. You can paste it into a message to the parent.');
+      } else {
+        setActionNotice('Sharing is unavailable in this browser. Download the report instead.');
+      }
+    } catch (shareError) {
+      if (shareError.name !== 'AbortError') {
+        console.error('Could not share class report:', shareError);
+        setActionNotice('Could not share the report. Try downloading it instead.');
+      }
+    }
   };
 
   const filteredStudents = students.filter(student => 
@@ -168,6 +177,7 @@ const ClassReports = ({ classId }) => {
   };
 
   const getScoreColor = (score) => {
+    if (score === null || score === undefined) return 'text-gray-600 bg-gray-100';
     if (score >= 90) return 'text-green-600 bg-green-50';
     if (score >= 80) return 'text-blue-600 bg-blue-50';
     if (score >= 70) return 'text-yellow-600 bg-yellow-50';
@@ -226,10 +236,23 @@ const ClassReports = ({ classId }) => {
         <div className="flex items-center justify-between mb-6">
           <h2 className="text-xl font-bold text-gray-900">Students</h2>
           <div className="flex items-center space-x-2">
-            <button className="p-2 text-gray-400 hover:text-gray-600 transition-colors">
+            <button
+              type="button"
+              disabled
+              title="Search is available; no additional roster filters are configured."
+              aria-label="Additional roster filters unavailable"
+              className="p-2 text-gray-300 cursor-not-allowed"
+            >
               <Filter className="w-4 h-4" />
             </button>
-            <button className="p-2 text-gray-400 hover:text-gray-600 transition-colors">
+            <button
+              type="button"
+              onClick={handleDownloadReport}
+              disabled={!studentMetrics}
+              title="Download the selected student's report"
+              aria-label="Download selected student report"
+              className="p-2 text-gray-400 hover:text-gray-600 disabled:cursor-not-allowed disabled:opacity-40 transition-colors"
+            >
               <Download className="w-4 h-4" />
             </button>
           </div>
@@ -277,7 +300,7 @@ const ClassReports = ({ classId }) => {
                         <div className="flex items-center space-x-1">
                           {getTrendIcon(metrics.trend, metrics.trendValue)}
                           <span className={`text-xs font-medium px-2 py-1 rounded-full ${getScoreColor(metrics.avgScore)}`}>
-                            {metrics.avgScore}%
+                            {metrics.avgScore === null ? 'N/A' : `${metrics.avgScore}%`}
                           </span>
                         </div>
                       </div>
@@ -286,7 +309,9 @@ const ClassReports = ({ classId }) => {
                         <span className="text-xs text-gray-500">
                           {metrics.completedAssignments}/{metrics.totalAssignments} assignments
                         </span>
-                        <span className="text-xs text-gray-500">{metrics.attendance}% attendance</span>
+                        <span className="text-xs text-gray-500">
+                          {metrics.attendance === null ? 'N/A attendance' : `${metrics.attendance}% attendance`}
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -343,11 +368,15 @@ const ClassReports = ({ classId }) => {
                       studentMetrics.trend === 'up' ? 'text-green-600' :
                       studentMetrics.trend === 'down' ? 'text-red-600' : 'text-gray-600'
                     }`}>
-                      {studentMetrics.trendValue > 0 ? '+' : ''}{studentMetrics.trendValue}%
+                      {studentMetrics.trendValue === null
+                        ? 'Insufficient data'
+                        : `${studentMetrics.trendValue > 0 ? '+' : ''}${studentMetrics.trendValue}%`}
                     </span>
                   </div>
                 </div>
-                <p className="text-3xl font-bold text-gray-900">{studentMetrics.avgScore}%</p>
+                <p className="text-3xl font-bold text-gray-900">
+                  {studentMetrics.avgScore === null ? 'N/A' : `${studentMetrics.avgScore}%`}
+                </p>
                 <p className="text-sm text-gray-600">Average Score</p>
               </div>
 
@@ -381,14 +410,18 @@ const ClassReports = ({ classId }) => {
                 <div className="flex items-center justify-between mb-2">
                   <Calendar className="w-8 h-8 text-amber-600" />
                   <span className={`px-2 py-1 rounded-full text-xs font-medium ${
+                    studentMetrics.attendance === null ? 'bg-gray-100 text-gray-600' :
                     studentMetrics.attendance >= 95 ? 'bg-green-100 text-green-800' :
                     studentMetrics.attendance >= 85 ? 'bg-yellow-100 text-yellow-800' : 'bg-red-100 text-red-800'
                   }`}>
-                    {studentMetrics.attendance >= 95 ? 'Excellent' :
+                    {studentMetrics.attendance === null ? 'Not recorded' :
+                     studentMetrics.attendance >= 95 ? 'Excellent' :
                      studentMetrics.attendance >= 85 ? 'Good' : 'Needs Attention'}
                   </span>
                 </div>
-                <p className="text-3xl font-bold text-gray-900">{studentMetrics.attendance}%</p>
+                <p className="text-3xl font-bold text-gray-900">
+                  {studentMetrics.attendance === null ? 'N/A' : `${studentMetrics.attendance}%`}
+                </p>
                 <p className="text-sm text-gray-600">Attendance</p>
               </div>
             </div>
@@ -406,8 +439,9 @@ const ClassReports = ({ classId }) => {
                     <span className="font-medium text-gray-900">Performance Trend</span>
                   </div>
                   <p className="text-sm text-gray-600">
-                    Score trend: {studentMetrics.trend === 'up' ? 'Improving' : studentMetrics.trend === 'down' ? 'Declining' : 'Stable'}
-                    {studentMetrics.trendValue !== 0 && ` (${studentMetrics.trendValue > 0 ? '+' : ''}${studentMetrics.trendValue}%)`}
+                    {studentMetrics.trend === null
+                      ? 'Not enough graded work to calculate a trend'
+                      : `Score trend: ${studentMetrics.trend === 'up' ? 'Improving' : studentMetrics.trend === 'down' ? 'Declining' : 'Stable'} (${studentMetrics.trendValue > 0 ? '+' : ''}${studentMetrics.trendValue}%)`}
                   </p>
                 </div>
                 <div className="bg-white rounded-xl p-4 border border-violet-200">
@@ -416,7 +450,9 @@ const ClassReports = ({ classId }) => {
                     <span className="font-medium text-gray-900">Engagement</span>
                   </div>
                   <p className="text-sm text-gray-600">
-                    {studentMetrics.doubtsAsked > 10 ? 'Very active' : 'Moderately active'} in doubt forum
+                    {studentMetrics.doubtsAsked === 0
+                      ? 'No doubts asked yet'
+                      : `Asked ${studentMetrics.doubtsAsked} question${studentMetrics.doubtsAsked === 1 ? '' : 's'} in the doubt forum`}
                   </p>
                 </div>
                 <div className="bg-white rounded-xl p-4 border border-violet-200">
@@ -427,7 +463,7 @@ const ClassReports = ({ classId }) => {
                   <p className="text-sm text-gray-600">
                     {studentMetrics.totalAssignments > 0 
                       ? Math.round((studentMetrics.completedAssignments / studentMetrics.totalAssignments) * 100)
-                      : 0}% of assignments completed
+                      : 'N/A'}{studentMetrics.totalAssignments > 0 ? '% of assignments completed' : ' - no assignments assigned'}
                   </p>
                 </div>
               </div>
@@ -436,14 +472,7 @@ const ClassReports = ({ classId }) => {
             {/* Action Buttons */}
             <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-6">
               <h3 className="text-lg font-semibold text-gray-900 mb-4">Quick Actions</h3>
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                <button 
-                  onClick={() => setShowMessageModal(true)}
-                  className="flex items-center space-x-2 p-3 bg-blue-50 text-blue-700 rounded-xl hover:bg-blue-100 transition-colors"
-                >
-                  <Mail className="w-4 h-4" />
-                  <span>Message Student</span>
-                </button>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <button 
                   onClick={handleDownloadReport}
                   className="flex items-center space-x-2 p-3 bg-emerald-50 text-emerald-700 rounded-xl hover:bg-emerald-100 transition-colors"
@@ -459,13 +488,16 @@ const ClassReports = ({ classId }) => {
                   <span>Share with Parent</span>
                 </button>
                 <button 
-                  onClick={handleGeneratePlan}
-                  className="flex items-center space-x-2 p-3 bg-violet-50 text-violet-700 rounded-xl hover:bg-violet-100 transition-colors"
+                  type="button"
+                  disabled
+                  title="AI learning plans will be connected in a later step."
+                  className="flex cursor-not-allowed items-center space-x-2 p-3 bg-violet-50 text-violet-500 rounded-xl opacity-60"
                 >
                   <Brain className="w-4 h-4" />
                   <span>Generate Plan</span>
                 </button>
               </div>
+              {actionNotice && <p role="status" className="mt-4 text-sm text-gray-600">{actionNotice}</p>}
             </div>
           </>
         ) : (

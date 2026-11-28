@@ -40,7 +40,18 @@ router.get('/:email/:id', async (req, res) => {
 // POST /api/student-doubts  - student creates a doubt
 router.post('/', async (req, res) => {
   try {
-    const { studentEmail, studentName, title, question, subject, category, priority, classId } = req.body;
+    const {
+      studentEmail,
+      studentName,
+      title,
+      question,
+      subject,
+      category,
+      priority,
+      classId,
+      topic,
+      initialAiAnswer
+    } = req.body;
 
     if (!studentEmail || !title || !question || !subject) {
       return res.status(400).json({ success: false, message: 'studentEmail, title, question and subject are required' });
@@ -68,10 +79,14 @@ router.post('/', async (req, res) => {
     const classItem = await Class.findById(resolvedClassId);
     if (!classItem) return res.status(404).json({ success: false, message: 'Class not found' });
 
+    const aiAnswer = typeof initialAiAnswer === 'string'
+      ? initialAiAnswer.trim().slice(0, 2000)
+      : '';
     const doubt = await Doubt.create({
       title,
       question,
       subject,
+      topic,
       category: category || 'general',
       priority: priority || 'medium',
       student: {
@@ -80,7 +95,10 @@ router.post('/', async (req, res) => {
       },
       class: resolvedClassId,
       teacher: classItem.teacher,
-      status: 'pending'
+      status: aiAnswer ? 'answered' : 'pending',
+      responses: aiAnswer
+        ? [{ author: 'AI Tutor', authorType: 'ai', message: aiAnswer }]
+        : []
     });
 
     res.status(201).json({ success: true, data: doubt, message: 'Doubt submitted successfully' });
@@ -124,6 +142,44 @@ router.put('/:email/:id/resolve', async (req, res) => {
     await doubt.save();
 
     res.json({ success: true, data: doubt, message: 'Doubt resolved' });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// PATCH /api/student-doubts/:email/:id/status - reopen or escalate a doubt
+router.patch('/:email/:id/status', async (req, res) => {
+  try {
+    const email = decodeURIComponent(req.params.email).toLowerCase().trim();
+    const { status } = req.body;
+    if (!['pending', 'escalated', 'resolved'].includes(status)) {
+      return res.status(400).json({ success: false, message: 'Status must be pending, escalated or resolved' });
+    }
+
+    const updates = {
+      status,
+      isResolved: status === 'resolved'
+    };
+    const update = { $set: updates };
+    if (status === 'resolved') {
+      updates.resolvedAt = new Date();
+    } else {
+      update.$unset = { resolvedAt: 1 };
+    }
+
+    const doubt = await Doubt.findOneAndUpdate(
+      { _id: req.params.id, 'student.email': email },
+      update,
+      { new: true, runValidators: true }
+    ).populate('class', 'name subject grade');
+
+    if (!doubt) return res.status(404).json({ success: false, message: 'Doubt not found' });
+
+    res.json({
+      success: true,
+      data: doubt,
+      message: status === 'resolved' ? 'Doubt resolved' : 'Doubt sent to your teacher'
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
