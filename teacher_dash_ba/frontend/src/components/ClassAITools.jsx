@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Brain, BookOpen, CheckCircle, Database, Loader, Plus, RefreshCcw, Sparkles } from 'lucide-react';
+import { Brain, BookOpen, CheckCircle, Database, Loader, Plus, RefreshCcw, Sparkles, Trash2 } from 'lucide-react';
 import apiService from '../services/api';
 
 const AI_BASE_URL = import.meta.env.VITE_AI_API_URL || 'http://localhost:8000';
@@ -180,8 +180,11 @@ const ClassAITools = ({ classId, classData }) => {
 
   const classKnowledge = useMemo(() => {
     return knowledgeItems.filter(item => {
-      const sameClass = toText(item.class_id) && toText(item.class_id) === toText(activeClassId);
-      const sameSubject = toText(item.subject).toLowerCase() === subject.toLowerCase();
+      const itemClassId = toText(item.classId || item.class_id);
+      const itemScope = toText(item.scope) || (itemClassId ? 'class' : 'subject');
+      const itemSubjectId = toText(item.subjectId || item.subject);
+      const sameClass = itemScope === 'class' && itemClassId === toText(activeClassId);
+      const sameSubject = itemScope === 'subject' && itemSubjectId.toLowerCase() === subject.toLowerCase();
       return sameClass || sameSubject;
     });
   }, [knowledgeItems, activeClassId, subject]);
@@ -190,6 +193,59 @@ const ClassAITools = ({ classId, classData }) => {
     const known = new Set(classKnowledge.map(item => toText(item.chapter).toLowerCase()));
     return chapters.filter(chapter => !known.has(toText(chapter).toLowerCase()));
   }, [chapters, classKnowledge]);
+
+  const handleVerifyChapter = async (item) => {
+    setSyncing(true);
+    try {
+      const itemClassId = toText(item.classId || item.class_id);
+      const scope = toText(item.scope) || (itemClassId ? 'class' : 'subject');
+      const response = await fetch(`${AI_BASE_URL}/verify-content`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scope,
+          ...(scope === 'class' ? { classId: activeClassId } : {}),
+          subjectId: item.subjectId || item.subject,
+          chapter: item.chapter,
+          verified: true
+        })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'Could not approve chapter');
+      showMessage(`Approved ${item.chapter}: ${data.updated_chunks} chunks are now verified`);
+      await fetchKnowledge();
+    } catch (error) {
+      showMessage(error.message || 'Could not approve chapter', 'error');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleDeleteKnowledgeItem = async (item) => {
+    if (!window.confirm(`Delete AI chunks for "${item.chapter} - ${item.topic}"?`)) return;
+    setSyncing(true);
+    try {
+      const response = await fetch(`${AI_BASE_URL}/remove-content`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subject: item.subject,
+          chapter: item.chapter,
+          topic: item.topic,
+          class_id: item.classId || item.class_id,
+          teacher_id: item.teacherId || item.teacher_id
+        })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'Could not delete AI chunks');
+      showMessage(`Deleted ${data.removed_chunks} AI chunks`);
+      await fetchKnowledge();
+    } catch (error) {
+      showMessage(error.message || 'Could not delete AI chunks', 'error');
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const handleSubmit = async (event) => {
     event.preventDefault();
@@ -209,8 +265,11 @@ const ClassAITools = ({ classId, classData }) => {
           subject: selectedSubject,
           chapter: form.chapter.trim(),
           topic: form.topic.trim(),
+          subject_id: selectedSubject,
           class_id: activeClassId,
           teacher_id: getTeacherId(),
+          scope: 'class',
+          verified: false,
           source_type: 'teacher-ai-tools'
         })
       });
@@ -250,8 +309,11 @@ const ClassAITools = ({ classId, classData }) => {
           subject: toText(item.subject) || form.subject || subject,
           chapter: toText(item.chapter) || form.chapter || '',
           topic: toText(item.topic) || form.topic || 'General',
+          subject_id: toText(item.subject) || form.subject || subject,
           class_id: activeClassId,
           teacher_id: getTeacherId(),
+          scope: 'class',
+          verified: false,
           source_type: 'teacher-class-content'
         })
       });
@@ -397,7 +459,7 @@ const ClassAITools = ({ classId, classData }) => {
         <section className="rounded-lg border border-gray-200 bg-white">
           <div className="border-b border-gray-100 p-5">
             <h3 className="font-semibold text-gray-900">What AI Knows</h3>
-            <p className="text-sm text-gray-500">These entries are available for AI quiz and doubt retrieval.</p>
+            <p className="text-sm text-gray-500">Only verified entries are available for AI quiz and doubt retrieval.</p>
             <div className="mt-3 flex flex-wrap gap-2 text-xs">
               {knowledgeChapters.slice(0, 8).map(chapter => (
                 <span key={toKey(chapter)} className="rounded-full bg-indigo-50 px-3 py-1 font-medium text-indigo-700">
@@ -432,6 +494,7 @@ const ClassAITools = ({ classId, classData }) => {
                     <th className="px-5 py-3">Topic</th>
                     <th className="px-5 py-3">Chunks</th>
                     <th className="px-5 py-3">Status</th>
+                    <th className="px-5 py-3">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
@@ -441,10 +504,38 @@ const ClassAITools = ({ classId, classData }) => {
                       <td className="px-5 py-4 text-gray-600">{toText(item.topic)}</td>
                       <td className="px-5 py-4 text-gray-600">{item.chunks}</td>
                       <td className="px-5 py-4">
-                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700">
-                          <CheckCircle className="h-3.5 w-3.5" />
-                          Added
+                        <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold ${item.verified ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'}`}>
+                          {item.verified ? <CheckCircle className="h-3.5 w-3.5" /> : null}
+                          {item.verified ? 'Verified' : 'Pending'}
                         </span>
+                      </td>
+                      <td className="px-5 py-4">
+                        <div className="flex items-center gap-2">
+                          {!item.verified && (
+                            (item.scope || (item.classId || item.class_id ? 'class' : 'subject')) === 'subject' ||
+                            toText(item.classId || item.class_id) === toText(activeClassId)
+                          ) && (
+                            <button
+                              type="button"
+                              onClick={() => handleVerifyChapter(item)}
+                              disabled={syncing}
+                              className="rounded bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                            >
+                              Approve Chapter
+                            </button>
+                          )}
+                          {(item.scope || (item.classId || item.class_id ? 'class' : 'subject')) === 'class' && toText(item.classId || item.class_id) === toText(activeClassId) && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteKnowledgeItem(item)}
+                              disabled={syncing}
+                              aria-label={`Delete ${item.chapter} ${item.topic} chunks`}
+                              className="rounded border border-red-200 p-1.5 text-red-600 hover:bg-red-50 disabled:opacity-50"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}

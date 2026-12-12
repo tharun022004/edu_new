@@ -1,6 +1,6 @@
 NODE_ENV=development
 PORT=5000
-MONGODB_URI=mongodb://localhost:27017/student_dashboard
+MONGODB_URI=mongodb://localhost:27017/education_portal
 JWT_SECRET=your_super_secret_jwt_key_here_make_it_long_and_secure_student_dashboard_2024
 JWT_EXPIRE=7d
 JWT_REFRESH_SECRET=your_refresh_secret_key_here_student_dashboard_2024

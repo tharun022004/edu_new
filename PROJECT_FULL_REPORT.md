@@ -1,6 +1,6 @@
 # EduPlatform: Full Project and Connectivity Report
 
-**Reviewed:** 2026-11-28
+**Reviewed:** 2026-11-30
 **Purpose:** Explain what is in the repository, how its applications and data connect, and where future changes are most likely to belong.
 
 > This is the architecture and code review. The services were subsequently started and smoke-tested; exact runtime checks and their limits are recorded separately in [PROJECT_LIVE_END_TO_END_VERIFICATION.md](./PROJECT_LIVE_END_TO_END_VERIFICATION.md). Local `.env` files were checked without reproducing secrets.
@@ -29,7 +29,7 @@ Student browser (Vite; default port 5173)
   │                                └─ proxies student activity / course data
   ├─ some screens ─────────────> Teacher Express API (port 5001)
   └─ AI chat / AI doubt / quiz > FastAPI AI service (default port 8000)
-                                   ├─ SQLite: ai_service/data/students.db (chat history)
+                                   ├─ MongoDB: education_portal.ai_chat_history
                                    ├─ local FAISS index: ai_service/data/faiss_index
                                    └─ Groq-hosted language model (GROQ_API_KEY)
 
@@ -78,8 +78,8 @@ Both frontends use Vite. The teacher Vite config does not set a port, and Vite's
 - `main.py`: FastAPI application and router registration.
 - `routes/`: `chat`, `content`, `doubt`, and `quiz` HTTP endpoints.
 - `services/`: Groq LLM prompts plus local FAISS embedding/index operations.
-- `db/student_db.py`: SQLite chat-history storage.
-- `data/`: AI runtime storage. A separate root-level `data/students.db` is also present in the repository; see storage notes below.
+- `db/student_db.py`: MongoDB chat-history storage in the shared `education_portal` database.
+- `data/`: local FAISS runtime storage.
 
 ### `project_setup/`
 
@@ -135,7 +135,7 @@ Student UI
 
 The student backend also has a local `Course` model and endpoints. These are a separate learning-course representation from teacher `Content`; the student-facing content proxy is what connects teacher-authored class content to the student UI. The repository has historical course/content synchronization docs, but there is no one shared model package that guarantees the two schemas stay aligned.
 
-The teacher backend can also send selected uploaded/extracted content to the AI service. AI indexing records subject, chapter, topic, class ID, teacher ID, source type, text hash, and chunk metadata in a local FAISS index. This index is distinct from MongoDB.
+The teacher backend can also send selected uploaded/extracted content to the AI service using its existing shared MongoDB connection. AI indexing records scope, subject/class/teacher IDs, chapter, topic, verification status, source type, text hash, and chunk metadata in a local FAISS index. Teacher and subject uploads default to pending; an approved chapter is persisted to the FAISS index before students can retrieve it.
 
 ### 4.4 Assignments and student submissions
 
@@ -185,16 +185,17 @@ These features similarly bridge systems through HTTP and class/student identity 
 
 | Feature | Request path | What the AI service does |
 |---|---|---|
-| Chat companion | Student UI `POST /chat` | Saves user message to SQLite, loads recent history, calls Groq, saves reply |
-| AI doubt answer | Student UI `POST /ask-doubt` | Searches local FAISS content, builds context, calls Groq |
-| AI quiz generation | Student UI `POST /generate-quiz` | Searches FAISS content, asks Groq for MCQs, parses/falls back to generated quiz |
-| Teacher knowledge upload | Teacher UI or teacher API `POST /upload-content` | Splits text into overlapping chunks, embeds, stores documents in FAISS |
-| Teacher knowledge listing | Teacher UI `GET /knowledge` | Groups FAISS metadata into subject/chapter/topic entries |
+| Chat companion | Student UI `POST /chat` | Requires the logged-in student's ID; stores messages in MongoDB `education_portal.ai_chat_history`, loads recent history, calls Groq, and saves the reply |
+| AI doubt answer | Student UI `POST /ask-doubt` | Searches all FAISS vectors, then keeps only verified chunks in the requested subject/class scope and optional chapter; returns `found: false` without calling Groq when none qualify |
+| AI quiz generation | Student UI `POST /generate-quiz` | Uses the same verified scope/chapter/distance gate; returns `found: false` without generating a quiz when no chunks qualify |
+| Teacher knowledge upload | Teacher UI or teacher API `POST /upload-content` | Cleans page-number/repeated-header noise, token-splits overlapping chunks, embeds them, and stores pending metadata in FAISS by default |
+| Teacher knowledge listing | Teacher UI `GET /knowledge` | Groups FAISS metadata by scope, subject/class, chapter/topic, and verification state |
+| Teacher chapter approval | Teacher UI `POST /verify-content` | Updates matching chapter metadata and immediately saves the FAISS index |
 | Remove indexed knowledge | Teacher UI/API `POST /remove-content` | Rebuilds the FAISS index excluding matched metadata |
 
-The browser and FastAPI service communicate directly for chat/doubt/quiz and teacher knowledge tools; those calls do not automatically pass through Express authentication. The teacher API also calls the AI API for content sync. The AI service uses `GROQ_API_KEY` from its local `.env`; the actual key is not included in this report.
+The browser and FastAPI service communicate directly for chat/doubt/quiz and teacher knowledge tools; those calls do not automatically pass through Express authentication. The student chat sends the logged-in user's ID, but the AI service does not independently validate a JWT. The teacher API also calls the AI API for content sync. The AI service uses `GROQ_API_KEY` from its local `.env`; the actual key is not included in this report.
 
-The chat SQLite helper stores messages by `student_id` and sends recent history to the model. The AI chat UI falls back to a fixed placeholder ID if it cannot find `userId` in local storage, so users without that key can share the same history bucket. Chat history is local SQLite data, not the MongoDB user record.
+The MongoDB chat helper stores `{ studentId, role, content, mode, timestamp }` documents in `education_portal.ai_chat_history`, with a compound `studentId`/`timestamp` index. The React chat reads the logged-in user's `_id`, `userId`, or `id` and refuses to send the request when no identity is available; there is no shared placeholder ID. Chat history is still separate from the MongoDB user document.
 
 ### 4.8 Learning progress analytics and class reports
 
@@ -287,9 +288,9 @@ The `users` collection can be shared because the database name is shared, but th
 ### Other storage
 
 - **FAISS:** local vector index beneath `ai_service/data/faiss_index`; document store/index files are loaded from disk.
-- **SQLite:** AI chat history in `ai_service/data/students.db`.
+- **AI chat history:** MongoDB `education_portal.ai_chat_history`; MongoDB is shared by the two Node applications and the AI chat service.
 - **Uploads:** teacher API serves its `uploads` directory and student assignment uploads are written under `uploads/submissions`. Confirm deployment persistence and backups for this directory.
-- **Checked-in database file:** `data/students.db` is tracked in Git. Review its contents and provenance locally before sharing the repository; if it contains real chat/user information, remove it from source control and follow the team's sensitive-data cleanup process.
+- **Local vector store:** FAISS remains filesystem-backed under `ai_service/data/faiss_index`; persist and back it up in deployments. The root and AI-service SQLite student databases have been removed, and `*.db` is ignored.
 
 ## 7. Authentication, authorization, and real-time behavior
 
@@ -349,8 +350,8 @@ These are review findings, not feature requests or edits made as part of this re
 
 1. **Student assignment adapter routes now require a verified student JWT and enrollment check.** Other teacher student-facing routes (including doubts, notes, and schedule/attendance) still use older identity contracts and may trust a supplied email. Review and secure those routes independently. The assignment frontend also still has direct teacher API calls that must be migrated to the authenticated student proxy.
 2. **AI endpoints are independently reachable.** The AI service uses wildcard CORS and the shown React calls do not send user authentication. Add authentication/authorization at the service or proxy it through a trusted API; scope knowledge reads/writes by teacher/class and avoid cross-class fallback.
-3. **AI retrieval progressively broadens its filter and ultimately searches without any filter.** In multi-class use this can return chunks outside the requested class/teacher context. Decide the intended sharing policy and make class/teacher filters mandatory where content is private.
-4. **Review the tracked SQLite file.** The repository contains `data/students.db`, while the AI service separately creates `ai_service/data/students.db`. Establish which is sample/runtime data and ensure no real conversation data is distributed in Git.
+3. **AI retrieval now scans the full FAISS index before applying strict metadata filters.** It requires `verified == true` and an exact subject-scope or class-scope match, optionally requires an exact chapter, and rejects squared-L2 distances above `1.0`. A missing match returns `found: false` without an LLM call. Continue validating threshold calibration against representative content and ensure the identity/scope supplied by direct callers is authorized.
+4. **SQLite chat storage has been removed.** Chat history now uses the shared MongoDB database and messages are keyed by the logged-in user ID; retention/deletion policy and server-side authentication of direct AI requests remain follow-up work.
 
 ### High priority: correctness and integration
 
@@ -365,7 +366,7 @@ These are review findings, not feature requests or edits made as part of this re
 
 11. **Documentation is stale and contradictory.** `project_setup/DATABASE_SCHEMA.md`, `BACKEND_SETUP_GUIDE.md`, `README.md`, and older reports describe separate MongoDB database names and old folder paths; both current `.env` files use `education_portal`. The teacher README's endpoint/feature list should also be checked against server-mounted routes.
 12. **Local-service URLs are repeated in UI code.** Some endpoints use env-configurable values, while others hard-code `localhost:5001` or `localhost:8000`. Centralize API bases so a deployment/environment change does not require editing many components.
-13. **AI chat identity/history needs a deliberate lifecycle.** The UI's fallback student ID is fixed, history is saved persistently in SQLite, and the helper reads only recent messages. Use a stable authenticated ID, define retention/deletion, and protect the history store.
+13. **AI chat history still needs a lifecycle and server-side identity validation.** Messages use the logged-in user ID and MongoDB, and only recent history is loaded. Define retention/deletion and authenticate the direct AI endpoint before relying on client-supplied IDs.
 14. **Uploads and AI index are local filesystem state.** Production deployment must persist, back up, and secure uploaded files and FAISS data; multiple service instances will not automatically share these local directories.
 15. **Tests are distributed and appear mostly script-based.** Add end-to-end integration coverage for login -> class join -> published materials -> assignment submit/grade and for AI content upload -> class-scoped retrieval. First establish which existing scripts are safe and runnable in a local test environment.
 16. **Keep live write-path checks repeatable.** Assignment lifecycle checks and Class Reports were exercised against local MongoDB, but the earlier smoke report is read-path-only and the Class Reports browser flow was not automated. Convert the high-value assignment and report workflows into repeatable integration tests and verify student JWT secret alignment in each deployment.
@@ -394,11 +395,11 @@ For cross-system work, change the producer, consumer, and connecting contract to
 
 1. Start with a clean local setup using the **actual directories**, verify all five services' health/startup output, and note the ports Vite selected.
 2. Correct the quick-start docs and launch scripts to the actual directory structure and explicit ports.
-3. Confirm whether both APIs are intentionally meant to share `education_portal`; document that configuration and the remaining separate Student/User models.
+3. Keep both Node APIs and AI chat on `education_portal`; document the shared database configuration and remaining separate Student/User models.
 4. Decide and secure student-facing teacher routes and AI-service access before putting real student data in the system.
 5. Fix/test Socket.IO request injection and class-room event delivery.
 6. Add a small end-to-end test for the key class/content/assignment flows, then choose a canonical model/API for duplicate course, doubt, and quiz concepts.
-7. Review the tracked SQLite database and local upload/index storage for privacy, retention, and deployment backup requirements.
+7. Review local upload/index storage for privacy, retention, and deployment backup requirements; define MongoDB chat-history retention.
 8. Keep Mongo-backed assignment lifecycle and class-report integration tests repeatable; verify `STUDENT_JWT_SECRET` configuration in both service deployments.
 
 ## 12. Source files to keep close while exploring

@@ -425,7 +425,7 @@ class ApiService {
       body: JSON.stringify({
         question,
         subject,
-        chapter: topic || 'General',
+        chapter: topic?.trim() || 'all',
         topic: topic || 'General',
         student_id: studentEmail || 'student_123',
         class_id: classId,

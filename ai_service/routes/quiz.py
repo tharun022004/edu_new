@@ -1,151 +1,104 @@
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
-from typing import Optional
-from services.faiss_db import DB_PATH, build_metadata_filter, get_embeddings
-from services.llm import generate_quiz
-from langchain_community.vectorstores import FAISS
 import os
+from typing import Optional
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, root_validator
+from langchain_community.vectorstores import FAISS
+
+from services.faiss_db import DB_PATH, get_embeddings, search_verified_content
+from services.llm import generate_quiz
 
 router = APIRouter()
 
-# Request model
+
 class QuizRequest(BaseModel):
     subject: str
-    chapter: str
+    chapter: Optional[str] = None
     topic: Optional[str] = None
+    subject_id: Optional[str] = None
     class_id: Optional[str] = None
     teacher_id: Optional[str] = None
+
+    @root_validator(pre=True)
+    def normalize_identifiers(cls, values):
+        values = dict(values or {})
+        for alias, field in (
+            ("subjectId", "subject_id"),
+            ("classId", "class_id"),
+            ("teacherId", "teacher_id"),
+        ):
+            if alias in values and field not in values:
+                values[field] = values.pop(alias)
+        return values
 
 
 @router.post("/generate-quiz")
 async def create_quiz(request: QuizRequest):
     try:
-        # 🔹 1. Check if FAISS DB exists
         if not os.path.exists(DB_PATH):
-            raise HTTPException(
-                status_code=404,
-                detail="Knowledge base is empty. Upload content first."
-            )
-        
-        print(f"\n[QUIZ] Generating for: {request.subject} - {request.chapter}")
+            return {
+                "status": "success",
+                "found": False,
+                "subject": request.subject,
+                "chapter": request.chapter or "all",
+                "total_questions": 0,
+                "quiz": [],
+                "metadata": []
+            }
 
-        # 🔹 2. Load FAISS DB
         vector_db = FAISS.load_local(
             DB_PATH,
             get_embeddings(),
             allow_dangerous_deserialization=True
         )
-        
-        # 🔹 3. Fetch relevant content with multiple search strategies
-        search_filters = []
-        
-        # Strategy 1: Most specific (class+topic+teacher)
-        if request.class_id:
-            search_filters.append(("Class+Topic+Teacher", build_metadata_filter(
-                request.subject,
-                request.chapter,
-                request.topic,
-                request.class_id,
-                request.teacher_id
-            )))
-            
-            # Strategy 2: Class+Topic (no teacher)
-            if request.topic:
-                search_filters.append(("Class+Topic", build_metadata_filter(
-                    request.subject,
-                    request.chapter,
-                    request.topic,
-                    request.class_id,
-                    None
-                )))
-            
-            # Strategy 3: Class only
-            search_filters.append(("Class Only", build_metadata_filter(
-                request.subject,
-                request.chapter,
-                None,
-                request.class_id,
-                None
-            )))
-        
-        # Strategy 4: Subject+Chapter+Topic
-        search_filters.append(("Subject+Chapter+Topic", build_metadata_filter(
-            request.subject,
-            request.chapter,
-            request.topic
-        )))
-        
-        # Strategy 5: Subject+Chapter (broadest)
-        search_filters.append(("Subject+Chapter", build_metadata_filter(
-            request.subject,
-            request.chapter
-        )))
+        query = request.topic or request.chapter or request.subject
+        matches = search_verified_content(
+            vector_db,
+            query,
+            subject_id=(request.subject_id or request.subject).strip(),
+            class_id=(request.class_id or "").strip(),
+            chapter=request.chapter
+        )
+        if not matches:
+            return {
+                "status": "success",
+                "found": False,
+                "subject": request.subject,
+                "chapter": request.chapter or "all",
+                "total_questions": 0,
+                "quiz": [],
+                "metadata": []
+            }
 
-        search_results = []
-        query_text = request.topic or request.chapter or request.subject
-        
-        for strategy_name, search_filter in search_filters:
-            print(f"   📍 Attempt: {strategy_name} with filter: {search_filter}")
-            try:
-                search_results = vector_db.similarity_search(
-                    query_text,
-                    k=12,
-                    filter=search_filter
-                )
-                if search_results:
-                    print(f"   ✅ Found {len(search_results)} chunks using {strategy_name}")
-                    break
-                else:
-                    print(f"   ❌ No results with {strategy_name}")
-            except Exception as e:
-                print(f"   ⚠️ Error with {strategy_name}: {str(e)}")
-                continue
-        
-        # Last resort: No filter
-        if not search_results:
-            print(f"   📍 Attempt: No Filter (Last Resort)")
-            try:
-                search_results = vector_db.similarity_search(
-                    query_text,
-                    k=12
-                )
-                if search_results:
-                    print(f"   ✅ Found {len(search_results)} chunks with no filter")
-                else:
-                    print(f"   ❌ No results even with unfiltered search")
-            except Exception as e:
-                print(f"   ⚠️ Error with unfiltered search: {str(e)}")
-        
-        # 🔹 4. Handle no content
-        if not search_results:
-            raise HTTPException(
-                status_code=404,
-                detail="No content found for this chapter."
-            )
-        
-        # 🔹 5. Combine chunks
-        context = "\n\n".join([doc.page_content for doc in search_results])
-        
-        # 🔹 6. Generate quiz using LLM
+        context = "\n\n".join(match["document"].page_content for match in matches)
         quiz = generate_quiz(context)
-        
-        # 🔹 7. Validate output
-        if not quiz or not isinstance(quiz, list):
-            raise HTTPException(
-                status_code=500,
-                detail="AI failed to generate valid quiz. Try again."
-            )
-        
+        if not isinstance(quiz, list):
+            raise HTTPException(status_code=500, detail="AI failed to generate a valid quiz. Try again.")
+
         return {
             "status": "success",
+            "found": True,
             "subject": request.subject,
-            "chapter": request.chapter,
+            "chapter": request.chapter or "all",
             "topic": request.topic or "General",
             "total_questions": len(quiz),
-            "quiz": quiz
+            "quiz": quiz,
+            "metadata": [
+                {
+                    "subjectId": match["document"].metadata.get("subjectId"),
+                    "classId": match["document"].metadata.get(
+                        "classId",
+                        match["document"].metadata.get("class_id")
+                    ),
+                    "chapter": match["document"].metadata.get("chapter"),
+                    "topic": match["document"].metadata.get("topic"),
+                    "scope": match["document"].metadata.get("scope"),
+                    "score": match["score"]
+                }
+                for match in matches
+            ]
         }
-        
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=str(error))

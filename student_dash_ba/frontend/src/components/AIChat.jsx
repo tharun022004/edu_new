@@ -9,6 +9,15 @@ const AIChat = () => {
   const [isLoading, setIsLoading] = useState(false);
   const messagesEndRef = useRef(null);
 
+  const getAuthenticatedStudentId = () => {
+    try {
+      const user = JSON.parse(localStorage.getItem('user') || '{}');
+      return user._id || user.userId || user.id || '';
+    } catch {
+      return '';
+    }
+  };
+
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   };
@@ -21,21 +30,28 @@ const AIChat = () => {
     e.preventDefault();
     if (!input.trim()) return;
 
+    const studentId = getAuthenticatedStudentId();
+    if (!studentId) {
+      setMessages(prev => [...prev, {
+        role: 'assistant',
+        content: 'Please sign in again before using AI chat.'
+      }]);
+      return;
+    }
+
     const userMessage = input.trim();
     setInput('');
     setMessages(prev => [...prev, { role: 'user', content: userMessage }]);
     setIsLoading(true);
 
     try {
-      // Temporary hardcoded student ID for MVP
-      const studentId = localStorage.getItem('userId') || 'student_123';
-      
       const response = await fetch('http://localhost:8000/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           student_id: studentId,
-          message: userMessage
+          message: userMessage,
+          mode: 'general'
         })
       });
 

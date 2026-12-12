@@ -361,7 +361,13 @@ const Quiz = () => {
       const response = await fetch(`${AI_BASE_URL}/generate-quiz`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ subject, chapter, topic: topic || undefined })
+        body: JSON.stringify({
+          subject,
+          subject_id: subject,
+          class_id: searchParams.get('classId') || undefined,
+          chapter,
+          topic: topic || undefined
+        })
       });
       const data = await response.json();
 
@@ -411,7 +417,9 @@ const Quiz = () => {
         setCurrentView('quiz');
         if (soundEnabled) toast.success('AI quiz generated!');
       } else {
-        toast.error(data.detail || 'Failed to generate AI quiz.');
+        toast.error(data.detail || (data.found === false
+          ? 'No verified content is available for this subject, class, or chapter.'
+          : 'Failed to generate AI quiz.'));
       }
     } catch (err) {
       toast.error('Failed to connect to AI Service.');

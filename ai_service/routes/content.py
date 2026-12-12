@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
-from typing import Optional
-from services.faiss_db import index_content, list_knowledge, remove_content
+from pydantic import BaseModel, root_validator
+from typing import Literal, Optional
+from services.faiss_db import index_content, list_knowledge, remove_content, verify_content
 import pickle
 from services.faiss_db import DB_PATH
 import os
@@ -10,12 +10,29 @@ router = APIRouter()
 
 class UploadRequest(BaseModel):
     text: str
-    subject: str
+    subject: str = "General"
     chapter: str
     topic: Optional[str] = None
+    scope: Literal["subject", "class"] = "class"
+    subject_id: Optional[str] = None
     class_id: Optional[str] = None
     teacher_id: Optional[str] = None
+    verified: bool = False
     source_type: Optional[str] = "manual"
+
+    @root_validator(pre=True)
+    def normalize_identifiers(cls, values):
+        values = dict(values or {})
+        for alias, field in (
+            ("subjectId", "subject_id"),
+            ("classId", "class_id"),
+            ("teacherId", "teacher_id"),
+        ):
+            if alias in values and field not in values:
+                values[field] = values.pop(alias)
+        if not values.get("subject") and values.get("subject_id"):
+            values["subject"] = values["subject_id"]
+        return values
 
 @router.get("/knowledge")
 async def get_knowledge():
@@ -113,7 +130,10 @@ async def upload_content(request: UploadRequest):
             topic=request.topic or "General",
             class_id=request.class_id or "",
             teacher_id=request.teacher_id or "",
-            source_type=request.source_type or "manual"
+            source_type=request.source_type or "manual",
+            scope=request.scope,
+            subject_id=request.subject_id or request.subject,
+            verified=request.verified
         )
 
         if result.get("status") != "success" or result.get("chunks_stored", 0) <= 0:
@@ -128,6 +148,8 @@ async def upload_content(request: UploadRequest):
             "text_length": result.get("text_length", 0),
             "metadata": result.get("metadata", {}),
             "subject": request.subject,
+            "subjectId": request.subject_id or request.subject,
+            "scope": request.scope,
             "chapter": request.chapter,
             "topic": request.topic or "General"
         }
@@ -144,6 +166,56 @@ class RemoveRequest(BaseModel):
     topic: Optional[str] = None
     class_id: Optional[str] = None
     teacher_id: Optional[str] = None
+
+
+class VerifyRequest(BaseModel):
+    chapter: str
+    verified: bool
+    scope: Optional[Literal["subject", "class"]] = None
+    subject_id: Optional[str] = None
+    class_id: Optional[str] = None
+
+    @root_validator(pre=True)
+    def normalize_identifiers(cls, values):
+        values = dict(values or {})
+        for alias, field in (("subjectId", "subject_id"), ("classId", "class_id")):
+            if alias in values and field not in values:
+                values[field] = values.pop(alias)
+        return values
+
+
+@router.post("/verify-content")
+async def verify_content_route(request: VerifyRequest):
+    chapter = request.chapter.strip()
+    if not chapter:
+        raise HTTPException(status_code=400, detail="Chapter is required")
+    if not request.class_id and not request.subject_id:
+        raise HTTPException(status_code=400, detail="classId or subjectId is required")
+
+    scope = request.scope or ("class" if request.class_id else "subject")
+    if scope == "class" and not request.class_id:
+        raise HTTPException(status_code=400, detail="classId is required to verify class content")
+    if scope == "subject" and not request.subject_id:
+        raise HTTPException(status_code=400, detail="subjectId is required to verify subject content")
+
+    updated = verify_content(
+        scope=scope,
+        chapter=chapter,
+        verified=request.verified,
+        subject_id=request.subject_id,
+        class_id=request.class_id
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="No matching chapter content was found")
+    return {
+        "status": "success",
+        "updated_chunks": updated,
+        "scope": scope,
+        "subjectId": request.subject_id,
+        "classId": request.class_id,
+        "chapter": chapter,
+        "verified": request.verified
+    }
 
 
 @router.post("/remove-content")

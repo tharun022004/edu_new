@@ -42,25 +42,12 @@ const mapSubjectToCategory = (subject) => {
   return 'mathematics';
 };
 
-// Cache for student database connection
-let studentConnection = null;
-
-// Helper function to get or create student database connection
+// Teacher and student records share the connection established by this backend.
 const getStudentConnection = async () => {
-  if (studentConnection && studentConnection.readyState === 1) {
-    return studentConnection;
+  if (mongoose.connection.readyState !== 1) {
+    throw new Error('Shared MongoDB connection is not ready');
   }
-  
-  const studentDbUri = process.env.STUDENT_MONGODB_URI || 
-                       process.env.MONGODB_URI?.replace('teacher_dashboard', 'student_dashboard') ||
-                       'mongodb://localhost:27017/student_dashboard';
-  
-  studentConnection = mongoose.createConnection(studentDbUri, {
-    useNewUrlParser: true,
-    useUnifiedTopology: true
-  });
-  
-  return studentConnection;
+  return mongoose.connection;
 };
 
 // Helper function to sync content to Course collection in student backend
@@ -1317,10 +1304,13 @@ exports.uploadFile = async (req, res, next) => {
             const aiResponse = await axios.post(`${AI_SERVICE_URL}/upload-content`, {
               text: aiText,
               subject,
+              subject_id: subject,
               chapter,
               topic,
               class_id: classId,
               teacher_id: teacherId,
+              scope: 'class',
+              verified: false,
               source_type: 'pdf-upload'
             });
 
@@ -2279,10 +2269,13 @@ const indexTextForAI = async ({
     const aiResponse = await axios.post(`${AI_SERVICE_URL}/upload-content`, {
       text: fullText,
       subject: subject || 'General',
+      subject_id: subject || 'General',
       chapter: chapter || 'General',
       topic: topic || 'General',
       class_id: classId || '',
       teacher_id: teacherId || '',
+      scope: 'class',
+      verified: false,
       source_type: sourceType || 'teacher-content'
     }, { timeout: 60000 });
 

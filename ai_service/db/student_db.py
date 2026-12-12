@@ -1,72 +1,49 @@
-import sqlite3
 import os
+from datetime import datetime, timezone
+from pathlib import Path
 
-# Ensure data folder exists
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA_DIR = os.path.join(BASE_DIR, "data")
-os.makedirs(DATA_DIR, exist_ok=True)
-DB_FILE = os.path.join(DATA_DIR, "students.db")
+from dotenv import load_dotenv
+from pymongo import ASCENDING, DESCENDING, MongoClient
 
-def init_db():
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    
-    # Create table (only once)
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS chat_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            student_id TEXT NOT NULL,
-            role TEXT NOT NULL,
-            message TEXT NOT NULL,
-            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
-        )
-    ''')
-    
-    conn.commit()
-    conn.close()
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+
+MONGODB_URI = os.getenv("MONGODB_URI", "mongodb://localhost:27017/education_portal")
+_client = MongoClient(MONGODB_URI)
+_database = _client["education_portal"]
+_chat_history = _database["ai_chat_history"]
+_index_initialized = False
 
 
-def save_message(student_id: str, role: str, message: str):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    
-    cursor.execute(
-        "INSERT INTO chat_history (student_id, role, message) VALUES (?, ?, ?)",
-        (student_id, role, message)
-    )
-    
-    conn.commit()
-    conn.close()
+def _ensure_index():
+    global _index_initialized
+    if not _index_initialized:
+        _chat_history.create_index([("studentId", ASCENDING), ("timestamp", ASCENDING)])
+        _index_initialized = True
+
+
+def save_message(student_id: str, role: str, content: str, mode: str = "general"):
+    _ensure_index()
+    _chat_history.insert_one({
+        "studentId": student_id,
+        "role": role,
+        "content": content,
+        "mode": mode,
+        "timestamp": datetime.now(timezone.utc)
+    })
 
 
 def get_chat_history(student_id: str, limit: int = 8):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    
-    # 🔥 FIXED QUERY (includes id in inner select)
-    cursor.execute(
-        """SELECT role, message FROM 
-           (SELECT id, role, message FROM chat_history 
-            WHERE student_id = ? 
-            ORDER BY id DESC 
-            LIMIT ?) 
-           ORDER BY id ASC""",
-        (student_id, limit)
+    _ensure_index()
+    messages = list(
+        _chat_history.find(
+            {"studentId": student_id},
+            {"_id": 0, "role": 1, "content": 1, "timestamp": 1}
+        )
+        .sort([("timestamp", DESCENDING), ("_id", DESCENDING)])
+        .limit(limit)
     )
-    
-    history = cursor.fetchall()
-    conn.close()
-    
-    # Format for LLM
-    formatted_history = []
-    for role, message in history:
-        formatted_history.append({
-            "role": role,
-            "content": message
-        })
-        
-    return formatted_history
-
-
-# Initialize DB
-init_db()
+    messages.reverse()
+    return [
+        {"role": message["role"], "content": message["content"]}
+        for message in messages
+    ]

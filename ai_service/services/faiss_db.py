@@ -1,7 +1,9 @@
 import os
 import pickle
 import hashlib
-from datetime import datetime
+import re
+from collections import Counter
+from datetime import datetime, timezone
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores import FAISS
 from langchain_community.embeddings import HuggingFaceEmbeddings
@@ -14,6 +16,7 @@ os.makedirs(DATA_DIR, exist_ok=True)
 DB_PATH = os.path.join(DATA_DIR, "faiss_index")
 embeddings = None
 MIN_INDEX_TEXT_LENGTH = 1
+MAX_L2_DISTANCE = 1.0
 
 def get_embeddings():
     global embeddings
@@ -33,43 +36,77 @@ def _clean_value(value, fallback=""):
     value = str(value).strip()
     return value if value else fallback
 
-def build_metadata_filter(subject: str, chapter: str, topic: str = None, class_id: str = None, teacher_id: str = None):
-    """
-    Build a metadata filter for FAISS similarity search.
-    IMPORTANT: Only include non-empty values to ensure proper matching.
-    Empty values are problematic with FAISS filters and cause search failures.
-    """
-    metadata_filter = {}
-    
-    subject = _clean_value(subject)
-    if subject:
-        metadata_filter["subject"] = subject
-    
-    chapter = _clean_value(chapter)
-    if chapter:
-        metadata_filter["chapter"] = chapter
-    
-    topic = _clean_value(topic)
-    if topic:
-        metadata_filter["topic"] = topic
-    
-    class_id = _clean_value(class_id)
-    if class_id:
-        metadata_filter["class_id"] = class_id
-    
-    teacher_id = _clean_value(teacher_id)
-    if teacher_id:
-        metadata_filter["teacher_id"] = teacher_id
-    
-    # If no valid filters, return empty dict (will search all documents)
-    return metadata_filter
-
 def _new_splitter():
-    return RecursiveCharacterTextSplitter(
-        chunk_size=900,
-        chunk_overlap=140,
+    tokenizer = getattr(get_embeddings().client, "tokenizer", None)
+    if tokenizer is None:
+        raise RuntimeError("The embedding model tokenizer is unavailable for token-based chunking.")
+    return RecursiveCharacterTextSplitter.from_huggingface_tokenizer(
+        tokenizer,
+        chunk_size=400,
+        chunk_overlap=60,
         separators=["\n\n", "\n", ". ", "? ", "! ", "; ", ", ", " ", ""]
     )
+
+
+def _clean_extracted_text(text):
+    text = (text or "").replace("\f", "\n")
+    lines = [line.strip() for line in text.splitlines()]
+    line_counts = Counter(line.casefold() for line in lines if line)
+    cleaned = []
+    for line in lines:
+        if not line:
+            continue
+        if re.fullmatch(r"[-–—]?\s*(?:page\s*)?\d+(?:\s*(?:of|/)\s*\d+)?\s*[-–—]?", line, re.IGNORECASE):
+            continue
+        if (
+            len(line) <= 100
+            and line_counts[line.casefold()] >= 3
+            and not re.search(r"[.!?]$", line)
+        ):
+            continue
+        cleaned.append(line)
+    return "\n".join(cleaned).strip()
+
+
+def _metadata_matches(metadata, subject_id, class_id, chapter=None):
+    if metadata.get("verified") is not True:
+        return False
+
+    scope = _clean_value(metadata.get("scope"))
+    stored_subject_id = _clean_value(metadata.get("subjectId"))
+    stored_class_id = _clean_value(metadata.get("classId"))
+    subject_match = bool(subject_id) and scope == "subject" and stored_subject_id == subject_id
+    class_match = bool(class_id) and scope == "class" and stored_class_id == class_id
+    if not (subject_match or class_match):
+        return False
+
+    requested_chapter = _clean_value(chapter)
+    if requested_chapter and requested_chapter.lower() != "all":
+        return _clean_value(metadata.get("chapter")) == requested_chapter
+    return True
+
+
+def search_verified_content(vector_db, query, subject_id=None, class_id=None, chapter=None):
+    """Search the entire index, then strictly retain approved content in the requested scope."""
+    total_vectors = int(getattr(vector_db.index, "ntotal", 0))
+    if total_vectors <= 0:
+        return []
+
+    # Fetch every vector before metadata filtering so small classes cannot be hidden by global top-k.
+    results = vector_db.similarity_search_with_score(
+        query,
+        k=total_vectors,
+        fetch_k=total_vectors
+    )
+    matched = []
+    for document, distance in results:
+        metadata = getattr(document, "metadata", {}) or {}
+        score = float(distance)
+        if score > MAX_L2_DISTANCE:
+            continue
+        if _metadata_matches(metadata, subject_id, class_id, chapter):
+            matched.append({"document": document, "score": score})
+    return matched
 
 def index_content(
     text: str,
@@ -78,9 +115,12 @@ def index_content(
     topic: str = "",
     class_id: str = "",
     teacher_id: str = "",
-    source_type: str = "manual"
+    source_type: str = "manual",
+    scope: str = "class",
+    subject_id: str = None,
+    verified: bool = False
 ):
-    text = (text or "").strip()
+    text = _clean_extracted_text(text)
     if len(text) < MIN_INDEX_TEXT_LENGTH:
         return {
             "status": "failed",
@@ -88,6 +128,9 @@ def index_content(
             "text_length": len(text),
             "reason": "No text available to index."
         }
+
+    if scope not in ("subject", "class"):
+        raise ValueError("scope must be either 'subject' or 'class'")
 
     chunks = _new_splitter().split_text(text)
     chunks = [chunk.strip() for chunk in chunks if chunk.strip()]
@@ -99,13 +142,21 @@ def index_content(
             "reason": "No valid chunks were created from the extracted text."
         }
 
-    now = datetime.utcnow().isoformat()
+    now = datetime.now(timezone.utc).isoformat()
+    subject_value = _clean_value(subject, "General")
+    class_value = _clean_value(class_id)
+    teacher_value = _clean_value(teacher_id)
     base_metadata = {
-        "subject": _clean_value(subject, "General"),
+        "subject": subject_value,
+        "scope": scope,
+        "subjectId": _clean_value(subject_id, subject_value),
+        "classId": class_value,
+        "teacherId": teacher_value,
+        "verified": verified is True,
         "chapter": _clean_value(chapter, "General"),
         "topic": _clean_value(topic, "General"),
-        "class_id": _clean_value(class_id),
-        "teacher_id": _clean_value(teacher_id),
+        "class_id": class_value,
+        "teacher_id": teacher_value,
         "source_type": _clean_value(source_type, "manual"),
         "text_length": len(text),
         "source_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
@@ -141,8 +192,9 @@ def index_content(
             if item.get("subject") == base_metadata["subject"]
             and item.get("chapter") == base_metadata["chapter"]
             and item.get("topic") == base_metadata["topic"]
-            and item.get("class_id", "") == base_metadata["class_id"]
-            and item.get("teacher_id", "") == base_metadata["teacher_id"]
+            and item.get("classId", "") == base_metadata["classId"]
+            and item.get("teacherId", "") == base_metadata["teacherId"]
+            and item.get("scope") == base_metadata["scope"]
         )
 
         print(f"   🔍 Verification: {matching_chunks} chunks found for this exact metadata")
@@ -179,9 +231,15 @@ def process_and_store_content(
     topic: str = "",
     class_id: str = "",
     teacher_id: str = "",
-    source_type: str = "manual"
+    source_type: str = "manual",
+    scope: str = "class",
+    subject_id: str = None,
+    verified: bool = False
 ):
-    return index_content(text, subject, chapter, topic, class_id, teacher_id, source_type).get("chunks_stored", 0)
+    return index_content(
+        text, subject, chapter, topic, class_id, teacher_id, source_type,
+        scope, subject_id, verified
+    ).get("chunks_stored", 0)
 
 def list_knowledge():
     if not os.path.exists(DB_PATH):
@@ -213,19 +271,27 @@ def list_knowledge():
             subject = _clean_value(metadata.get("subject"), "General")
             chapter = _clean_value(metadata.get("chapter"), "General")
             topic = _clean_value(metadata.get("topic"), "General")
-            class_id = _clean_value(metadata.get("class_id"))
-            teacher_id = _clean_value(metadata.get("teacher_id"))
+            class_id = _clean_value(metadata.get("classId"), _clean_value(metadata.get("class_id")))
+            teacher_id = _clean_value(metadata.get("teacherId"), _clean_value(metadata.get("teacher_id")))
+            subject_id = _clean_value(metadata.get("subjectId"), subject)
+            scope = _clean_value(metadata.get("scope"), "class" if class_id else "subject")
+            verified = metadata.get("verified") is True
             source_type = _clean_value(metadata.get("source_type"), "unknown")
             created_at = _clean_value(metadata.get("created_at"))
-            key = (subject, chapter, topic, class_id, teacher_id)
+            key = (subject, subject_id, scope, chapter, topic, class_id, teacher_id, verified)
 
             if key not in grouped:
                 grouped[key] = {
                     "subject": subject,
+                    "subjectId": subject_id,
+                    "scope": scope,
                     "chapter": chapter,
                     "topic": topic,
+                    "classId": class_id,
                     "class_id": class_id,
+                    "teacherId": teacher_id,
                     "teacher_id": teacher_id,
+                    "verified": verified,
                     "source_type": source_type,
                     "text_length": int(metadata.get("text_length") or 0),
                     "chunks": 0,
@@ -276,62 +342,83 @@ def remove_content(subject: str, chapter: str, topic: str = None, class_id: str 
     if not os.path.exists(pkl_path):
         return 0
 
-    try:
-        with open(pkl_path, "rb") as file:
-            docstore, _ = pickle.load(file)
+    with open(pkl_path, "rb") as file:
+        docstore, _ = pickle.load(file)
 
-        docs = list(getattr(docstore, "_dict", {}).values())
+    docs = list(getattr(docstore, "_dict", {}).values())
 
-        keep_texts = []
-        keep_metas = []
-        removed = 0
+    keep_texts = []
+    keep_metas = []
+    removed = 0
 
-        for doc in docs:
-            metadata = getattr(doc, "metadata", {}) or {}
-            s = _clean_value(metadata.get("subject"), "General")
-            ch = _clean_value(metadata.get("chapter"), "General")
-            tp = _clean_value(metadata.get("topic"), "General")
-            cid = _clean_value(metadata.get("class_id"))
-            tid = _clean_value(metadata.get("teacher_id"))
+    for doc in docs:
+        metadata = getattr(doc, "metadata", {}) or {}
+        s = _clean_value(metadata.get("subject"), "General")
+        ch = _clean_value(metadata.get("chapter"), "General")
+        tp = _clean_value(metadata.get("topic"), "General")
+        cid = _clean_value(metadata.get("classId"), _clean_value(metadata.get("class_id")))
+        tid = _clean_value(metadata.get("teacherId"), _clean_value(metadata.get("teacher_id")))
 
-            match = True
-            if _clean_value(subject) and s != _clean_value(subject):
-                match = False
-            if _clean_value(chapter) and ch != _clean_value(chapter):
-                match = False
-            if topic is not None and _clean_value(topic) and tp != _clean_value(topic):
-                match = False
-            if class_id is not None and _clean_value(class_id) and cid != _clean_value(class_id):
-                match = False
-            if teacher_id is not None and _clean_value(teacher_id) and tid != _clean_value(teacher_id):
-                match = False
+        match = True
+        if _clean_value(subject) and s != _clean_value(subject):
+            match = False
+        if _clean_value(chapter) and ch != _clean_value(chapter):
+            match = False
+        if topic is not None and _clean_value(topic) and tp != _clean_value(topic):
+            match = False
+        if class_id is not None and _clean_value(class_id) and cid != _clean_value(class_id):
+            match = False
+        if teacher_id is not None and _clean_value(teacher_id) and tid != _clean_value(teacher_id):
+            match = False
 
-            if match:
-                removed += 1
-                continue
+        if match:
+            removed += 1
+            continue
 
-            # keep this doc
-            content = getattr(doc, "page_content", None)
-            if content is None:
-                # fallback, try text attribute
-                content = getattr(doc, "text", "")
-            keep_texts.append(content)
-            keep_metas.append(metadata)
+        content = getattr(doc, "page_content", None)
+        if content is None:
+            content = getattr(doc, "text", "")
+        keep_texts.append(content)
+        keep_metas.append(metadata)
 
-        # Rebuild index from kept docs
-        if keep_texts:
-            vector_db = FAISS.from_texts(texts=keep_texts, embedding=get_embeddings(), metadatas=keep_metas)
-            vector_db.save_local(DB_PATH)
-        else:
-            # no docs remain: remove index files
-            try:
-                for fname in os.listdir(DB_PATH):
-                    os.remove(os.path.join(DB_PATH, fname))
-            except Exception:
-                pass
+    if keep_texts:
+        vector_db = FAISS.from_texts(texts=keep_texts, embedding=get_embeddings(), metadatas=keep_metas)
+        vector_db.save_local(DB_PATH)
+    else:
+        for filename in os.listdir(DB_PATH):
+            file_path = os.path.join(DB_PATH, filename)
+            if os.path.isfile(file_path):
+                os.remove(file_path)
+        os.rmdir(DB_PATH)
 
-        return removed
+    return removed
 
-    except Exception as e:
-        print(f"Error removing content: {e}")
+
+def verify_content(scope, chapter, verified, subject_id=None, class_id=None):
+    if not os.path.exists(DB_PATH):
         return 0
+
+    vector_db = FAISS.load_local(DB_PATH, get_embeddings(), allow_dangerous_deserialization=True)
+    updated = 0
+    docs = getattr(vector_db.docstore, "_dict", {}).values()
+    for doc in docs:
+        metadata = getattr(doc, "metadata", {}) or {}
+        stored_class_id = _clean_value(metadata.get("classId"), _clean_value(metadata.get("class_id")))
+        stored_subject_id = _clean_value(metadata.get("subjectId"), _clean_value(metadata.get("subject_id"), metadata.get("subject")))
+        stored_scope = _clean_value(metadata.get("scope"), "class" if stored_class_id else "subject")
+        if stored_scope != scope or _clean_value(metadata.get("chapter")) != chapter:
+            continue
+        if class_id and stored_class_id != class_id:
+            continue
+        if subject_id and stored_subject_id != subject_id:
+            continue
+        metadata["scope"] = scope
+        metadata["subjectId"] = stored_subject_id
+        metadata["classId"] = stored_class_id
+        metadata["teacherId"] = _clean_value(metadata.get("teacherId"), _clean_value(metadata.get("teacher_id")))
+        metadata["verified"] = verified is True
+        updated += 1
+
+    if updated:
+        vector_db.save_local(DB_PATH)
+    return updated
